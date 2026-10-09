@@ -1,170 +1,93 @@
 ---
 name: delegate-to-local
-description: Hand work to your local LLM (llama.cpp, llama-swap, Ollama, LM Studio, any OpenAI-compatible server) instead of spending Claude tokens on it. WRITE - you write a contract, the local model writes or patches the files, a script gates and reviews them, you read a few-line report. ASK - the local model greps and reads the project itself and answers, so file contents never enter your context. Offer it unprompted whenever work fits, and go big - several files and ~1000 lines per pass, many passes per spec, 200,000 chars of context, patch mode for files too big to re-emit. Triggers: "delegate this", "hand this to the local model", "ask the local model", "build X with the local LLM", "find every ..." in a large repo.
+description: Hands coding work to the user's local LLM (llama.cpp, llama-swap, Ollama, LM Studio, vLLM - any OpenAI-compatible server) so the cloud model spends few tokens. Use it when the user asks for it - they type /delegate-to-local, or tell you to delegate or to use or ask the local model. Do not start it unprompted - it trades wall time for tokens, and that trade is the user's call. Once asked, push all the reading and writing you can through it for that task, or for the whole session if the user says so. ASK answers repo questions with path:line citations; WRITE writes or patches files to a contract, gated, reviewed and retried; AGENT finds and edits the files itself.
 ---
 
 # Delegate to Local
 
-Two modes, one script, one report.
+The user asked for the local model. From now on, for the task they named (or the whole session if they said so), the local model reads and writes code and you decide and check. Your tokens go on questions, tasks and short reports, not on file contents.
 
-| Mode | Use it for | You write | You get back |
+A follow-up on the same work is the same task: research first, then "now build it" or "fix what you found", keeps the delegation. Measured 2026-10-06: two asks, then the user said "implement this well", and the rest of the job (318K output tokens, 174 file reads) ran without the local model.
+
+## Where your tokens go
+
+You pay for what you read, what you write, and every turn, which re-sends your whole context. A file you read stays in your context for every later turn. So:
+
+- **Do not read code to find out how it works. Ask.** One question costs ~150 tokens out and a ~300-token answer. Reading the files costs thousands, every turn after.
+- **Do not read files to prepare a delegation.** Ask for the names and signatures you need, or let agent mode find the files.
+- **A short task beats a long spec.** Measured 2026-10-05, a 3-file dashboard change: done directly, 112K tokens; delegated with an 8,800-char write spec built from files read in full, 138K. The spec cost more than the edit.
+- **It costs time.** Measured 2026-10-08, an 11-file feature: alone 109K tokens in 4 min; delegated 88K tokens in 26 min. That is why it runs only when the user asks.
+- **Do it yourself** only for a small edit in a file already in your context, design calls, and the boundary files the script refuses (auth, migrations, RLS, security definer, entitlements, `.server.*`).
+
+## Pick a mode
+
+| You need | Mode | You write | You read |
 |---|---|---|---|
-| **write** | Files to create or edit | A contract and a spec | SUMMARY/STATUS lines |
-| **ask** | A question answered by reading the repo | One question | The answer and a STATUS line |
+| Facts: where, how, what calls what, "find every X", log triage | ask | One question | The answer |
+| A change you can describe, in files you have not read | agent | The user's request plus what you know | Files changed, one-line reply |
+| New code from an exact contract: a module, parser, component, test file; or exact edits to files you name | write | A spec (read write.md first) | One SUMMARY line per pass |
 
-**Write mode: read `write.md` (next to this file) before you write a spec.** It has
-the sizing, the contract rules, the spec format, the report and the failure table.
-Never write a spec from memory: the script rejects unknown keys, and a vague
-contract is the only failure mode observed. This file covers the decision (1),
-running either mode (2) and ask mode (3).
+- Tell the user in one line which mode and why.
+- Start with **agent** for most changes: your cost is the task and the report. Use **write** when you can state the result exactly (signatures, asserted text) or the new code is long: it checks your contract word for word.
+- Several questions or changes in a row: one run each, one after another. Never stop to read the code yourself between them.
 
-Quality comes from the contract. The script can only enforce what you put in
-`task` and `assert`. Spend your tokens there, not on reading generated code. Every
-number here is measured; the runs are in `reference.md`.
-
-## 1. Delegate or not?
-
-**Default to delegating, and aim high.** The limit is whether you can write a
-checkable contract, not how much code there is. Overhead is ~500 tokens per pass.
-Size costs the local model wall-clock, which is free, not your tokens.
-
-**Delegate**
-- Any self-contained work you can state a contract for: components, parsers,
-  protocol or algorithm modules, helpers, docs, test suites, fixtures, config
-  generators, whole small subsystems.
-- Hard logic: a 366-line tokenizer + Pratt parser + evaluator went green in 146 s.
-  A 117-line RFC 4180 CSV parser against a 31-test gate: green first try, 30 s.
-- Several files in one pass (types + implementation + barrel: green in 10 s), and
-  many passes in one spec (the model loads once; 6 passes went 6/6 in 45 s). A
-  file too small for its own run is still worth adding to a batch.
-- A lot of context: 188,466 chars across 12 files, 11 exact constants recalled.
-- Mechanical refactors, and scoped edits when you can name every member that
-  must survive. For a big existing file, `"patch": true` sends SEARCH/REPLACE
-  blocks, so a 150 KB `ui.html` can still be delegated.
-
-**Make it delegable before you give up**
-- No mechanical gate? Write the test file yourself, then delegate the
-  implementation against it. That gates every retry automatically.
-- Contract too vague? Ask ONE clarifying question, then proceed.
-- Don't know the codebase well enough? **Use ask mode first** (section 3) to get
-  the exact paths and signatures, then write the spec from its answer.
-
-**Write it yourself — these do not move**
-- Boundary files: migrations, RLS, security-definer RPCs, auth, `.server.ts`,
-  entitlements. The script refuses these; never route around it.
-- Work needing live judgement you must own, or design you cannot pin down.
-- A one-line edit, unless it joins a batch you are already writing.
-
-## 2. Run it (both modes)
+## Run it
 
 ```sh
+S=~/.claude/skills/delegate-to-local/scripts/delegate-loop.ts   # in this skill's directory
 W=<your scratchpad dir>
-S=~/.claude/skills/delegate-to-local          # this skill's directory; the script is scripts/delegate-loop.ts inside it
-$S/scripts/delegate-loop.ts "$W/spec.json" --log "$W/run.log"                      # write
-$S/scripts/delegate-loop.ts --ask "<question>" --root /abs/path --log "$W/ask.log"  # ask
+$S --root /abs/project --log "$W/ask.log" --ask - <<'EOF'
+<question>
+EOF
+$S --root /abs/project --log "$W/agent.log" --agent - <<'EOF'
+<task>
+EOF
+$S "$W/spec.json" --log "$W/run.log"            # write
 ```
 
-- Run it with `run_in_background: true` and a 900000 ms timeout, then carry on. Do
-  not poll. When the notice arrives, Read the output file it names — that is the
-  whole report, a few lines. Never `cat` the log; the errors are in the report.
-- Call the script by that direct path. `bun run ...` gets rewritten by hooks and
-  the report comes back mangled.
-- **No server pre-check.** The script finds the server, the model and the context
-  size itself (from `~/.config/delegate-to-local/config.json`, `DELEGATE_URL` /
-  `DELEGATE_MODEL` / `DELEGATE_CTX`, or `--url` / `--model` / `--ctx`) and reports
-  `STATUS: aborted — cannot reach the model server ...` (exit 3) with the setting to
-  fix. Do not probe the server first. Never point it at a thinking or vision build:
-  the loops need plain answers and tool calls.
-- **One run at a time.** The server has one slot. Runs started together queue; they
-  do not go faster. The script holds a lock: a second run waits (`--lock-wait`,
-  default 1800 s) and its report gets a `NOTE: waited Ns ...` line. Put several
-  passes in one spec, and start the next ask when the last one reports.
-- Every report ends in a `STATUS:` line. `STATUS: aborted — ...` is a setup problem
-  (bad spec key, missing file, server down, lock) and names its own fix.
+- Give the question or task as `-` with a quoted heredoc, as above. In a double-quoted string the shell eats `$name` and backticks: on 2026-10-05 the route file `orders_.$orderId.fulfillment.tsx` reached the model as `orders_..fulfillment.tsx`, and that part came back "not found".
 
-## 3. Ask mode (read-only)
+- Bash in the foreground, `timeout: 600000` (Claude Code; elsewhere give the call 10 minutes). stdout is the whole report. Never read the log. An ask (420 s cap) and an agent run (480 s cap) end inside that time. A longer write run moves to the background: wait for its notice, then Read the output file it names. Do not poll.
+- While a write run goes, do not edit its scope files: it writes them in place. Ask and agent runs are safe to work beside (agent mode works in a copy).
+- A spec goes in the same Bash call as the run: `cat > "$W/spec.json" <<'EOF'` ... `EOF`, then the command. Keep the file: on a failure you Edit it and re-run.
+- Call the script by this path, never via `bun run`. One run at a time (one GPU slot); a second run waits and says so.
+- Skip it only if the user says the GPU is busy. Do not check the server first: a down server reports `STATUS: aborted` in seconds.
+- `STATUS: aborted` is setup (bad key, missing file, server down) and names its fix. `STATUS: failed` comes with a `FIX:` line. Follow it, re-run at most twice, then do the task yourself and say so.
 
-The model explores with `read_file`, `list_dir` and `grep`, sandboxed to the root,
-and answers. Nothing is written. The files it reads go into its context, not yours.
+## Ask mode
 
-**Use it for** inventories and "find every X"; orientation in a repo you do not
-know; content audits across many files; log or build triage with `--stdin`; and
-**getting the exact signatures and paths for a write-mode spec**, which is the
-cheapest way to make a big delegation possible.
+Read-only. The model sees the project layout, greps, outlines files and reads them under `--root`; only its answer reaches you. Up to 32 turns and 420 s.
 
-**It is excellent at locating, listing and quoting.** 27 of 27 HTTP routes in a Go
-server, every path:line right, in 17 s with no file read; 22 of 22 Flask blueprints
-in a 3,650-file repo, including three declared across multiple lines.
+- One topic per ask; related parts of one flow (how X is made, deleted, refunded) are one topic. Say when to stop: "List each handler as path:line with its HTTP method. Stop when `server/routes/` is covered."
+- "Map this whole module" is several topics. Split it: one ask for the tables and actions, one for the components, one for other modules that touch it. One 7-part ask (2026-10-05) used all 30 reads and left parts unread. Each ask now gets 60 reads; `--read-budget 100` for one very wide inventory.
+- Name the files, directories and symbols you know; each saves it turns.
+- Inventories come back as a bare list, else about 200 words; per-item citations run longer. `--max-tokens 16000` for a very big inventory.
+- Never paste code into the question. Pipe output instead: `bun test 2>&1 | tail -300 | $S --ask 'which tests fail and why? path:line' --root /abs/project --stdin` (a piped ask takes its question in single quotes). Same for build errors, logs and a big `git diff` you must review.
+- Trust it for orientation: in tests its citations were exact or a few lines off. It miscounts past ~25 items: ask for the list and count it yourself. Read a cited line yourself only when a wrong answer would cost more than the read (a bug verdict, a security claim).
+- `WARNING: not found: X` means it could not answer part X. When it answered NOT FOUND early, the script already sent it back once to look. Re-ask only X, naming the file or symbol you know. Do not read the files yourself instead.
 
-**Do not trust it to COUNT a large set.** With reasoning off, totals over roughly
-25 items drift (a true 50 came back as 38, from a grep that had handed it every
-match). **Ask it to LIST, then count the list yourself**, or check with `grep -c`.
+## Agent mode
 
-**Do it yourself when** the answer needs judgement you must own, needs this
-conversation's context, or is one Grep away. For a verdict, treat its answer as a
-first pass and spot-check the load-bearing findings.
+Headless Claude Code on the local model, with Read, Edit and read-only Bash (rg, grep, find), in a private copy of `--root`. Afterwards the script reverts edits to boundary files, formats, runs the gate on the changed files (tsc + eslint with a `tsconfig.json`, else your `verify`), checks asserts, reviews the diff, and sends failures back into the same session (2 more rounds). Only then do its changes go into the project.
 
-### Write the question
+- It needs the `claude` CLI on PATH and a server that also serves the Anthropic API (`/v1/messages`; llama-server and llama-swap do). Without them the run fails and says why: use write mode.
+- You may keep working in the project during the run. The checks and the review see only the agent's changes. A file you changed during the run keeps your version; a `CONFLICT:` line names it and where the agent's version is.
+- The whole run stops at 480 s (`--max-seconds N`), so it fits one foreground Bash call. With no time left it skips further rounds and the review, and says so in a WARNING.
+- Size: real runs in a 1,700-file app, 2026-10-05: 3 files 3.6 min; 4 files 7.4 min, using all 60 turns of a round; 7 files 11.6 min with `--max-seconds 1200`, green with review=OK, yet with three real defects the caller then fixed by hand (it read the saved setting where the task said the unsaved select). Give one run 1-3 files. Split bigger work into runs, one after another, each with its own short task (the shared code first, then each screen). The same small edit in several files (three pickers) is one run that names them all.
+- A new pure function with its tests: put the cases in the task as input -> expected output, or use write mode with asserts. When the agent writes both the code and the tests, a wrong test and wrong code look the same to it: on an 11-file feature (2026-10-08) such a run failed after 3 rounds, and an ask about which side was wrong answered wrongly.
 
-Measured 2026-09-22 on a 1,700-file app: a 4-part "how is an order created"
-question with a stop clause answered in 9 turns / 97 s with a 1,400-char answer;
-"How do notifications work in this app?" answered in 7 turns / 82 s with a
-5,000-char answer. **The answer lands in your context**, so a loose question costs
-you about four times the tokens of a focused one. Time grows with what the model
-reads: every file it reads stays in its context for every later turn, and the model
-now sees only per-file counts for a grep with over 200 matches, so it drills in
-instead of dumping.
+- The task: the user's request in your words, the files and symbols you know, what must not change, and "done" in one line. Name things; do not paste code.
+- Tests or a non-TS gate: `--verify "bun test src/x.test.ts" --verify "bunx tsc --noEmit"` (one flag per command, program found on PATH). It replaces tsc + eslint, so list tsc too when you want it. No tsconfig and no `--verify`: no gate, and a WARNING says so. A spec file (`{"root", "agent", "verify", "assert"}`) only when you need asserts.
+- The gate may already fail: you changed a shared file yourself and hand the broken callers over. Just run it. The agent gets those errors with the task; afterwards only new errors, or errors in files it changed, count. `WARNING: the gate already failed before the run; N ... remain in files the agent did not change: <files>` names what is left for you or a next run.
+- `files=` lists every file it changed with `+added/-removed`. Expected files and sizes: done. A file you did not expect: read `git diff` of that file only.
+- `REMOVED ASSERTS:` lists old test asserts whose checked values are gone, each with its closest new form (`now:`). Asserts only reshaped (`toBe` to `toEqual`, an added argument, the same values) are just counted. The agent was already asked once to name the task words behind each change or put the old behaviour back (in a 3-file test it turned a wrong run right). So a listed one is a change the agent stands by: check it against the task. One the task does not call for: a second agent run that names the case to keep.
+- A run that ends on its turn limit while green gets one more round to finish. `WARNING: the agent used all N turns in its last round` means it ran out again: some of the task may be undone. Split the rest into a new run.
 
-- **One topic per ask.** Split a multi-part question when the parts touch different
-  files. They run one after another anyway, and each one finishes sooner.
-- **Say what a complete answer is**, so it knows when to stop and how much to
-  write: "List each handler as path:line with its HTTP method. Stop when you have
-  covered `server/routes/`." For a verdict: "Answer in under 150 words."
-- **Name the files, directories and functions you already know.** Each one saves a
-  turn of searching.
-- For a huge file say "grep it, do not read it". Ask for `path:line` citations when
-  you want to verify. Do not paste file contents into the question.
-- A long question goes in a spec file: `{ "root": ..., "ask": "...", "readBudget": 30 }`.
+## After a run
 
-### Flags
+- Green: do not re-read the files. Run the tests the gate did not run. Tell the user the files, the gate, the review result and what is unverified. Do not commit.
+- A specific worry about the result ("does the preview use the unsaved select?"): ask it, naming the file. That costs a question and an answer, not the diff.
+- A `REVIEW:` block (agent mode): the model's own review thinks something is wrong. Nothing was changed for it, because its fixes made correct code wrong (three times, 2026-10-05 and 2026-10-08). It is often wrong: check each finding against the task, by an ask naming the file or by reading that hunk, and fix only the real ones (a short agent run).
+- Write mode still applies its review's fix: `review=fixed` may be wrong, and with `review=kept-verified` the kept version may still hold the problem.
 
-- `--read-budget N` (default 15) caps `read_file`; `grep` and `list_dir` cost no
-  reads. **Use 40 for any inventory.** It is a cap, not a target: the 22-blueprint
-  run used 3 of 40, the 27-route run 0 of 40.
-- `--max-read-chars N` (default 40000): a longer file is cut to head 60% / tail 40%
-  and the marker names the dropped line range. **Raise it to read a large file
-  whole** (a 70,000-char file at 80000 was quoted correctly from its middle). Do not
-  raise it past what the question needs: at 160000 one 150 KB HTML file added
-  ~43,000 tokens to every later turn.
-- `--max-tokens N` (default 8000) is the answer budget. Ask mode does not grow it
-  and does not retry. For a big inventory pass `--max-tokens 16000` up front.
-- `--max-turns N` (default 20). The model is told its turn limit, and told again at
-  60% of it. Before the 2026-09-21 guards, 7 of 13 real asks ran all 20 turns; the 4
-  asks measured since all stopped on their own by turn 9. A STATUS that shows all
-  20 turns means the question was too loose: narrow it.
-- `--stdin` attaches piped input:
-  `tail -500 build.log | ... --ask "which 3 errors block the build?" --stdin`.
-- Loop guards need no flags (detail in `reference.md`): broken or runaway turns are
-  thrown away, each distinct call runs once, and two turns in a row that only
-  repeat earlier calls end tool use.
-
-### Read the answer
-
-```
-STATUS: answered — 4 turn(s), 3 file(s) read of 40, 2 grep(s), 1 list(s), 41s. Log: ...
-```
-
-- **A `WARNING:` line before STATUS says what went short and what to do.** Relay it
-  with the answer.
-  - `used all N turns` or `the context filled up`: the model did not choose to
-    answer; it was made to. **Treat the answer as partial.** Re-ask the missing part
-    as its own narrower question rather than raising the limits.
-  - `read budget exhausted`, `the answer was cut off`: re-run with the flag it names.
-  - `tool calls broke twice in a row`: the answer covers only what it had read.
-- `N repeated call(s) skipped`, `N turn(s) thrown away`, `tool use ended on repeats`
-  in STATUS mean a loop guard fired. The answer is still usable.
-- Spot-check a cited `path:line` when the answer will drive a change. Lines that
-  point at a call or a statement were exact in every measured run; lines that point
-  at a function's start were off by a few lines about 1 time in 4.
-
-Model facts, sizing, gates, guards and every measured run: `reference.md`.
+Write-mode specs: write.md. Flags, guards, limits, measured numbers: reference.md.

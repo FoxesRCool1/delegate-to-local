@@ -1,462 +1,192 @@
 # delegate-loop reference
 
-Detail behind `SKILL.md` (decision, running, ask mode) and `write.md` (write mode).
-Read the section you need; the happy path does not need this file.
+Detail behind SKILL.md and write.md. Script: `~/.claude/skills/delegate-to-local/scripts/delegate-loop.ts`; `--help` lists every flag and key. E1 and E2 in the notes below are replays of real commits in a 1,700-file TypeScript app: E1 a 3-file dashboard change, E2 an 11-file product-search change.
 
-Script: `scripts/delegate-loop.ts` in this skill's directory
-(`~/.claude/skills/delegate-to-local/` for a user install). `--help` prints the spec
-format, every flag and the settings order.
+## Settings and server
 
-## Spec fields
+First match wins: flag > environment > config file > detection > built-in.
 
-| Field | Where | Meaning |
-|---|---|---|
-| `root` | top | Absolute project root. `scope` and `context` are relative to it and must resolve inside it. |
-| `model` | top | Optional: the model id for this spec. Settings order: `--model` > spec > `DELEGATE_MODEL` > config file > the only model the server lists. Never a thinking or vision build. |
-| `passes[]` | top | Ordered passes. A failing pass stops the batch. Top-level `verify`, `eslintScope`, `maxTokens`, `allowShrink`, `patch`, `review` are defaults each pass may override. |
-| `name` | pass | Label in the report. Defaults to the first scope file. |
-| `task` | pass | The contract. No length limit — the script never checks it. A 92-line contract produced a correct 567-line file. |
-| `scope` | pass | The files this pass may create or edit. **More than one is fine**, and often better: group a file with its types and its barrel. Every file is emitted complete in the same reply. |
-| `context` | pass | Read-only files shown to the model. Put the real signatures here so it matches actual names. |
-| `assert` | pass | Contract checks. See below. |
-| `verify` | pass/top | Custom gate, argv arrays run in `root`. Replaces tsc+eslint. |
-| `eslintScope` | pass/top | Narrow eslint's reach. Defaults to `scope`. |
-| `maxTokens` | pass/top | Generation budget. Default 8000 (~1000 lines). Doubles on truncation, up to 4 times / 32000 (~3500 lines). |
-| `allowShrink` | pass/top | Skip the shrink guard for a pass meant to delete code. |
-| `patch` | pass/top | `true`: the model sends SEARCH/REPLACE edit blocks instead of whole files. For edits to files too big to re-emit. See Patch mode. |
-| `review` | pass/top | Self-review on (default) or off. |
-
-**Spec checks, before any model call** (`STATUS: aborted`, exit 4). An unknown key
-is refused, with the right name when it is a near miss (`asserts` → `assert`,
-`read_budget` → `readBudget`): a misspelt `assert` would otherwise give a green pass
-with no contract checks. With `passes`, only the default keys named above may sit at
-the top level. An assert `file` must be one of the pass's `scope` paths, because the
-model can write nothing else and a typo there would burn every retry on correct code.
-
-To reference a file from a sibling project, copy a trimmed version into a
-temporary `_ref/` inside `root` and delete it afterwards. The script refuses
-paths that escape `root`.
-
-## Settings
-
-Three settings, first match wins: **flag > environment > config file > detection >
-built-in**.
-
-| Setting | Flag | Env | Config key | Detection | Built-in |
+| Setting | Flag | Env | Config key | Detected from | Built-in |
 |---|---|---|---|---|---|
 | server URL | `--url` | `DELEGATE_URL` | `url` | — | `http://127.0.0.1:8080` |
 | model id | `--model` (or `model` in the spec) | `DELEGATE_MODEL` | `model` | the only id the server lists at `/v1/models` | — (several served and none chosen aborts, naming them) |
 | context ceiling | `--ctx` | `DELEGATE_CTX` | `ctx` | `n_ctx` from `/props` (llama-server) or `/upstream/<model>/props` (llama-swap) | 32768, with a log line saying so |
 
-The config file is `~/.config/delegate-to-local/config.json` (`DELEGATE_CONFIG` moves
-it; `XDG_CONFIG_HOME` is honoured), a JSON object with any of `url`, `model`, `ctx`.
-An unknown key is refused like a spec key. `install.sh` writes it. The server is
-anything OpenAI-compatible that streams and does tool calls: llama-server,
-llama-swap, Ollama, LM Studio, vLLM. Only llama-server reports its context size, so
-**with any other server set `ctx`** to the model's real context length; a prompt
-that overflows an unknown ceiling is cut by the server without a word, and the head
-of the prompt, where the contract lives, is what goes. The probe runs after the run
-lock is held, because behind llama-swap it loads the model.
+- The config file is `~/.config/delegate-to-local/config.json` (`DELEGATE_CONFIG` moves it; `XDG_CONFIG_HOME` is honoured), a JSON object with any of `url`, `model`, `ctx`. The probe runs after the run lock is held, because behind llama-swap it loads the model.
+- **With Ollama, LM Studio or vLLM, set `ctx`** to the model's real context length: they do not report it, and a prompt over it is cut at its head, where the contract lives, without a word. Ollama's default context is small: raise `num_ctx` (or `OLLAMA_CONTEXT_LENGTH`) and set `ctx` to match.
+- **Agent mode** also needs the Anthropic Messages API (`/v1/messages`) at the same URL, and the `claude` CLI. llama-server and llama-swap serve that API. Its context grew to 86K tokens on a 3-file change: give it 64K or more.
+- **Thinking models work.** Write, fix and review calls think, with 4096 tokens of extra room (`THINK_HEADROOM` in the script: match your server's `--reasoning-budget`). Ask and agent turns send `chat_template_kwargs: {enable_thinking: false}`; a server or template without that switch ignores it. Measured 2026-09-25 on Bonsai 2 27B: write mode failed a parser pass and a CSV pass with thinking off and passed both with it on.
+- **Measured setups:** Qwen3.8-27B (UD-Q4_K_XL, thinking off, 96K context) for the README numbers; Ternary Bonsai 2 27B (thinking on, 256K context) for the rest; each on one 24 GB GPU with one request slot. `examples/llama-swap.config.yaml` is a starting point. Another model or GPU changes the speeds.
 
-## Sizing
+## Spec fields
 
-- **~7.5 tokens per line** of TypeScript, measured across 7 generated files
-  (6.2–8.3). Budget `maxTokens = lines x 9`.
-- **Context ceiling 98,304 tokens**, estimated at `characters / 3.5`. The
-  pre-flight refuses when `prompt + maxTokens` exceeds it, rather than letting the
-  server reject mid-run.
-- **The 3.5 ratio only holds for source.** Measured against the loaded model's own
-  tokenizer: TypeScript 3.54, Markdown 4.30, JSON 2.50, `tsconfig.json` 2.62,
-  `bun.lock` 1.88, minified JSON 1.53, base64 1.33. Dense data in `context` can
-  pass the pre-flight and still overflow the server, which drops the head of the
-  prompt — where the system prompt and your contract live. Keep lockfiles,
-  minified assets and large JSON fixtures out of `context`.
-- **Prefill ~1 s per 1,900 characters** (188,466 chars measured at ~100 s). Paid
-  before the first output token; it is the biggest wall-clock lever.
-- **Decode 46–61 tok/s** on shallow prompts. A 567-line file is ~78 s of generation.
-- **The context check runs before every model call.** Each retry appends the
-  model's reply plus up to 12,000 chars of gate errors. When `prompt + maxTokens`
-  would pass `--ctx`, the oldest (reply, feedback) pairs are dropped first — every
-  reply re-sends the complete change, so the newest pair is enough. A budget bump
-  is capped at the room that is left. Only a first prompt that cannot fit stops
-  the pass (`prompt exceeds context ceiling`).
-- **Self-review does not re-send `context`** — only the generated file, or in patch
-  mode a unified diff with 8 lines of context. A pass with a 54,600-token context
-  reviewed in 6 s. Leaving review on is close to free.
+| Field | Where | Meaning |
+|---|---|---|
+| `root` | top | Absolute project root; `scope`/`context` must resolve inside it. |
+| `model` | top | Optional model id. |
+| `passes` | top | Ordered passes; the first non-green one stops the batch. |
+| `name` | pass | Report label; defaults to the first scope file. |
+| `task` | pass | The contract. No length limit. |
+| `scope` | pass | Files the pass may create or edit. |
+| `context` | pass | Read-only files for the model. Checked when the pass starts, so it may list an earlier pass's output. |
+| `assert` | pass | Contract checks. |
+| `verify` | pass/top | Gate argv arrays run in `root`; all must exit 0. Replaces tsc+eslint. |
+| `fix` | pass/top | Formatter argv arrays run after each write, before the gate; exit codes ignored. Replaces the default `eslint --fix`. |
+| `eslintScope` | pass/top | Files eslint checks; default `scope`. |
+| `maxTokens` | pass/top | Budget floor per call. |
+| `allowShrink` | pass/top | Turn off the shrink guard. |
+| `patch` | pass/top | Default on when every scope file exists. `false` forces full-file; `true` forces patch (new files come back whole). |
+| `review` | pass/top | Self-review, default on. |
 
-## Patch mode
+A top-level pass/top value is every pass's default. An unknown key is refused with the right name (`asserts` → `assert`) before any call, exit 4. To show a file from outside `root`, copy a trimmed version into `_ref/` inside it and delete it after.
 
-`"patch": true` on a pass (or top level). For an edit to a file too big to emit
-whole: the default budget re-emits ~1000 lines, the ceiling ~3500, and a 150 KB
-HTML file is ~43,000 tokens. The model answers with one block per change:
+## Assert forms
 
-```
-<<<EDIT web/ui.html>>>
-<<<SEARCH>>>
-function formatRemaining(minutes) {
-    const m = Number(minutes || 0);
-<<<REPLACE>>>
-function formatRemaining(minutes) {
-    const m = Number(minutes || 0);
-    if (m >= 1440) return Math.floor(m / 1440) + 'd';
-<<<END>>>
-```
+- `"text"` or `{"text": ...}`: literal, must appear in a scope file. Compared with all whitespace removed and trailing commas before `) ] }` dropped, so a wrapped signature matches and a wrong name fails. No escaping; may end in a comma.
+- `{"text": ..., "absent": true}`: must not appear.
+- `{"text": ..., "file": "path"}`: only that file counts; it must be in `scope` (else exit 4). Unpinned checks accept any scope file.
+- `{"regex": ...}`: JavaScript regex, `m` flag, strict then whitespace-tolerant. In JSON `\` is `\\`.
 
-- **Applied to the original.** Every attempt's blocks are applied to the file as it
-  was when the pass began, in order (a later block sees the earlier blocks'
-  result). So every reply must carry the full set of edits, and the retry prompt
-  says so. A failed attempt never leaves half an edit behind.
-- **All or nothing.** If any block fails, nothing is written and every failure is
-  fed back like a compiler error.
-- **Matching.** Exact text first. Then line by line ignoring trailing whitespace.
-  Then ignoring indentation, in which case REPLACE is shifted to the file's
-  indentation. It must match exactly one place: several matches name the lines and
-  ask for a neighbouring line; no match shows the real numbered lines where the
-  SEARCH's first line occurs, or says no line matches it.
-- **Deleting.** An empty REPLACE deletes the lines, including their line break.
-- **New files** in a patch pass still come back as `<<<FILE path>>>` blocks. A FILE
-  block for a file that already exists is refused ("change it with EDIT blocks").
-- **Same guards.** Scope, boundary, shrink guard, gate, `assert`, review (on the
-  diff), rollback of a review fix that fails the gate.
-- **Contract.** Say where each change goes by naming its neighbour ("directly after
-  the closing brace of function formatElapsed"). Assert the new text and the
-  neighbours that must survive, same as any edit.
-
-## `assert` forms
-
-```json
-"assert": [
-  "export function clamp(n: number, lo: number, hi: number): number",
-  { "text": "toFixed(2)", "absent": true },
-  { "text": "export const VERSION", "file": "src/index.ts" },
-  { "regex": "^import \\{ [A-Za-z, ]+ \\} from \"\\./money\"$" }
-]
-```
-
-- A plain string, or `{"text": ...}`, is literal text. It is compared with all
-  whitespace removed and trailing commas before `) ] }` dropped, so a signature
-  the model wrapped onto two lines still matches while a wrong name or type still
-  fails. No escaping needed.
-- `absent: true` inverts the check.
-- `file` pins the check to one path, which must be in `scope` (the spec is refused
-  otherwise). Without `file`, any scope file may satisfy the check —
-  so **when `scope` lists more than one file, pin every positive check with
-  `file`**, or a pass that puts everything in one file still passes.
-- `{"regex": ...}` is a JavaScript regex with the `m` flag, tried strictly first
-  and then with the same whitespace tolerance. In JSON, `\` is `\\`.
-
-The checks are listed in the model's prompt up front, and a failed check is fed
-back exactly like a compiler error. Measured: given a full signature the model
-matches it first try; given prose like `@throws RangeError when lo > hi` it writes
-``@throws {RangeError} when `lo > hi` `` and the check never matches. Anchor only
-on text you dictated character for character.
+Failures are fed back like compiler errors. A dictated signature is matched; prose (`@throws RangeError when lo > hi`) gets reworded and never matches.
 
 ## Gates
 
-**TypeScript (default).** Needs `tsconfig.json` and an eslint config in `root`.
-Runs `bunx tsc --noEmit`, then `bunx eslint` on the scope files that exist.
+- **Default:** `bunx eslint --fix` on the scope files the model wrote, then `bunx tsc --noEmit`, then `bunx eslint` on the existing scope files. Needs `tsconfig.json` in `root` (else exit 4); without an eslint config it is tsc alone. The fix step exists because prettier/prettier errors (a call that now fits on one line) cost a retry each; measured 2026-10-01 on a 2,300-line component.
+- **`fix`:** formatters for a `verify` gate, run the same way: `[["/usr/bin/gofmt","-w","x.go"]]`, `[["/usr/bin/ruff","format","x.py"]]`. The log names the files they changed.
+- **Errors** fed back and reported have the absolute `root` prefix stripped.
+- **`verify`:** absolute tool paths; check only files that exist. For a file that may not exist yet:
+  `["/usr/bin/python3", "-c", "import pathlib,py_compile; p='bin/x.py'; py_compile.compile(p, doraise=True) if pathlib.Path(p).exists() else None"]`
+- **Pre-flight:** the gate runs on the unchanged tree first. A gate that cannot run or times out stops the pass in 0 s (`gate cannot run`). One that fails is the baseline (since 2026-10-08; before, it refused and needed `--allow-dirty-gate`, now a no-op): a tsc error counts when it is new (path, code and message, line and column aside, as a multiset) or in a scope file; any other gate section counts unless it reads as before, numbers aside. Old errors left outside the scope print as `WARNING: pass=<name>: the gate already failed before the pass; N ... remain outside its scope: <files>`. So a test-first pass and a new file the project already imports need no flag. Skipped when the previous pass left the tree green under the same gate (same `verify`, or tsc + eslint over the same files). On a later pass of a batch every error counts, since an earlier pass may have broken the gate on purpose (code first, then its callers or tests).
+- **Every command ends:** one that cannot start reports `cannot run "<tool>"`; one past `--gate-timeout` (300 s, `0` = none) is killed with `timed out after Ns`. At pre-flight that is a gate that never ends (watch mode, a prompt); on a retry, usually an endless loop in the generated code. No stdin.
+- `node --check`, `py_compile`, `qmllint` prove syntax only. A hand-written test suite is the strongest gate and usually less work than the code.
 
-**Everything else** sets `verify`. Rules: absolute tool paths; only check files
-that already exist (a gate that fails because a not-yet-written file is missing
-burns every retry). Pattern for a file that may not exist yet:
+## Patch mode
 
-```json
-"verify": [
-  ["/usr/lib/qt6/bin/qmllint", "-I", "/usr/share/omarchy/shell", "App.qml"],
-  ["/usr/bin/python3", "-c", "import pathlib,py_compile; p='bin/helper.py'; py_compile.compile(p, doraise=True) if pathlib.Path(p).exists() else None"],
-  ["/usr/bin/node", "--check", "Model.js"]
-]
+Default when every scope file exists. The model answers with blocks:
+
+```
+<<<EDIT src/cart.ts>>>
+<<<SEARCH>>>
+export function total(lines: CartLine[]): string {
+<<<REPLACE>>>
+export function total(lines: CartLine[]): string {
+  if (lines.length === 0) return formatCents(0);
+<<<END>>>
 ```
 
-**A failed attempt is named in the log.** The log line `attempt N failed verification:` is followed by the failing command and the first 1,200 chars of its output, so a gate error can be told from a contract miss without reading the model's transcript. The report carries the last attempt's errors under STATUS.
+- **SEARCH must match exactly one place:** exact text, then ignoring trailing whitespace, then ignoring indentation (REPLACE is re-indented). Several matches: it is shown them and asked for a neighbouring line. No match: it gets the real numbered lines where SEARCH's first line occurs.
+- **Applied to the ORIGINAL file every attempt**, in order, so each reply carries the full set of edits.
+- **All or nothing:** one failed block writes nothing.
+- An empty REPLACE deletes lines. A new file comes back as `<<<FILE path>>>`; a FILE block for an existing file is refused.
+- Same guards as full-file; the review is shown a diff.
+- **Why default:** 2026-09-30, copy of a real 1,700-file TypeScript app. Patch went green on attempt 1 at 723, 1,495 and 2,689 lines, byte-identical to a hand-made reference, 72-119 s at any size. Full-file was exact at 723 and 1,495 lines but 1.3-1.7x slower, and at 2,689 lines silently altered untouched code on attempt 1 in 2 of 2 runs (caught only because tsc broke).
 
-**A gate command always ends in a result.** One that cannot start (a wrong path in
-`verify`) comes back as `cannot run "<tool>": ENOENT ...`, and the pre-flight then
-stops the pass in 0 s. One that runs past `--gate-timeout` (default 300 s per
-command; `0` = no limit) is killed and counts as failed with `timed out after Ns`:
-at the pre-flight that means the gate never ends on its own (watch mode, a prompt);
-on a retry it usually means an endless loop in the generated code, and the message is
-fed back to the model like any other error. Gate commands get no stdin.
+## Budget and context
 
-Know what the gate proves. `qmllint`, `py_compile`, `node --check` are SYNTAX
-checks. Wiring and behaviour are what `assert`, the self-review, and your smoke
-test are for. A hand-written unit-test suite is the strongest gate available and
-is usually less work than writing the implementation: measured, a 32-test suite
-drove a 366-line module to green, and a 75-test suite drove a 567-line one, with
-no generated code read by the caller.
+- **Full-file:** the budget is raised to fit re-emitting the existing scope files, up to 65536 tokens (~6,000 lines). An explicit value is never lowered.
+- **Patch:** 8000 unless set, enough for several hundred changed lines. Set `maxTokens` past ~600 (~10 tokens per line).
+- **Truncation** doubles the budget, up to 4 times / 65536, without spending a retry.
+- **Thinking:** write, fix and review calls think; the script adds 4096 tokens for it. Ask turns do not think.
+- **Before every call**, prompt (chars / 3.5) + budget must fit the context ceiling (`ctx`). Retries append the reply and up to 12,000 chars of errors; the oldest are dropped to fit. Only a first prompt that cannot fit fails.
+- chars / 3.5 holds for source only. JSON, lockfiles, minified files and base64 are denser: they pass the check, overflow, and the server silently drops the head of the prompt (the contract).
 
-**Pre-flight.** Before any network call the gate runs on the UNCHANGED tree. A
-gate that already fails cannot tell the model's mistakes from the project's.
-Measured: a project whose eslint config could not parse TypeScript burned 4
-attempts and 58 s producing correct code; the pre-flight catches that in 0 s. In a
-batch the pre-flight is skipped for a pass whose predecessor left the tree green
-under the same gate.
+## Retries
 
-`--allow-dirty-gate` is for one shape only: the gate already refers to the file the
-pass has not written yet, so it cannot pass until that file lands. That covers a new
-module the project already imports (tsc fails), and a new module its tests already
-import (the `verify` gate fails). It is NOT a way past a gate that is broken for any
-other reason. Measured: a `verify` gate of `unittest` over a test that imports the
-scope file aborted at `gate already failing before any change` on the first run,
-and went green with the flag.
+- **Error context:** each retry gets the gate errors plus the numbered lines around every location they name (tsc `path(l,c)`, eslint's file header and `l:c`, Python's `File "p", line l`, and `path:l[:c]`): ±3 lines, up to 10 locations, from the files as they are now. In patch mode the model has only seen the original file, so this is the first time it sees what its edit did. A file outside scope is labelled read-only.
+- **Near misses:** a missed text assert names the closest line (most shared identifiers); a SEARCH whose first line matches nothing shows the most similar part of the file.
+- **Early stops:** the same errors (line numbers aside) three attempts in a row end the pass (`same errors 3 attempts in a row`); gate errors only in files outside scope two attempts in a row end it too (`errors only outside scope: <files>`, FIX: add them to scope). Neither fires on the last attempt.
+- **Temperature:** attempt 1 at 0.2, retries at 0.6 (Qwen3's thinking-mode setting), so a retry does not repeat attempt 1's mistake.
+- **Task reminder:** after more than 40,000 chars of files the task is repeated (over 3,000 chars: pointed back to) just before the reply starts.
+- **`--from <pass>`:** re-runs a batch from that pass (name or 1-based number), after the spec is fixed; the passes before it are already green on disk.
 
-## Guards inside the loop
+## Other write guards
 
-- **Context files must exist.** Checked at the start of each pass (not at load, since
-  a later pass may list an earlier pass's output). A missing one fails the pass with
-  `note="context file not found"` before the gate or the model runs. It used to be
-  skipped with a line in the log, and the model then guessed the names it was meant
-  to copy.
-- **Shrink guard.** An edit to a file of 20+ lines that comes back under 50% of
-  its line count is rejected and fed back as an error. The file on disk is not
-  touched. `allowShrink: true` for a pass that is meant to remove code.
-- **Budget bumps.** `finish_reason: length` doubles `maxTokens` and retries, up to
-  4 bumps and 32,000 tokens. Bumps do not consume error-correction retries. A
-  truncated reply is dropped from the transcript, not kept.
-- **Out-of-scope paths** in the response are ignored and the model is told so.
-- **Boundary paths** (auth, migrations, RLS, security definer, entitlements,
-  `.server.*`) are refused on the declared scope/context and on every path the
-  model returns. Tokenised on the path relative to `root`, so `authMiddleware.ts`
-  and `user-auth/` match and `author.ts` does not.
-- **Fail-fast batch.** The first non-green pass logs `FAILED — stopping the batch`
-  and the remaining passes never run. Files already written by green passes stay
-  on disk, as does the last failing generation of the dead pass.
-- **Run lock.** One run per server URL at a time, via a lock file in
-  `~/.cache/delegate-to-local/` (`DELEGATE_LOCK_DIR` overrides it; the tests use that).
-  A second run polls every 2 s, logs `waiting: another delegate-loop run (pid, mode
-  on root, started)`, and prints `NOTE: waited Ns ...` in its report. After
-  `--lock-wait` seconds (default 1800; `0` = do not wait) it aborts with exit 3. The
-  holder touches the lock file every 15 s. A lock is removed as stale only when it
-  is over 60 s old AND its pid is gone (or now belongs to a process that is not
-  delegate-loop), so a holder in a sandbox with its own pids is still respected. The
-  lock is freed on exit, including SIGINT/SIGTERM/SIGHUP; after a SIGKILL the next
-  run clears it within about a minute.
-- **Self-review.** After green, a fresh conversation asks the model to judge the
-  files against the contract and reply `OK` or a list of at most 5 defects.
-  Findings get one fix attempt through the same gate and checks. If the fix is not
-  green, the verified version is restored (`review=kept-verified`) and the findings
-  are printed in a `REVIEW:` block for you to judge. Reasoning is off in this build
-  and the review is capped at 1500 tokens, so on hard logic the prose rambles and
-  can contradict itself — read a REVIEW block for *where* it is uneasy, which
-  reliably marks an ambiguity in your contract, not for what it concludes.
-
-## Model and sizing
-
-Reference setup, where every number in these docs was measured: **Qwen3.8-27B,
-Unsloth UD-Q4_K_XL (17.5 GB on disk)**, served by llama.cpp through llama-swap,
-fully on a 24 GB GPU, nothing offloaded to CPU. Vision off (`--no-mmproj`) and
-reasoning off (`-rea off`): there is no thinking phase. MTP speculative decoding is
-on (`--spec-type draft-mtp --spec-draft-n-max 3`). The config is
-`examples/llama-swap.config.yaml`. Another model or GPU changes the speeds and the
-tokens-per-line ratio below; the loop, the gates and the guards do not change.
-
-- **Context ceiling 98,304 tokens** (`-c 98304`).
-- **Prefill ~1 s per 1,900 chars** of source (~550 tok/s at 55k depth, falling to
-  ~375 tok/s near 100k).
-- **Decode 46–61 tok/s** shallow, ~41 tok/s near a 100k prompt.
-- **Swap-in ~4 s** when the chat build was loaded or after the 900 s idle unload.
-  One `passes` batch pays it once.
-- **Recall is good at depth:** 11/11 exact constants pulled from 12 context files
-  totalling 54,600 tokens; 5/5 needles in a 99,657-token haystack.
-- **VRAM about 23.4 of 24.0 GiB** while loaded. That is expected, not a fault. (The
-  17.5 GB weight figure is decimal bytes; the VRAM figures are GiB.)
-
-Measured 2026-09-15 against this build, all green, no generated code read by the
-caller:
-
-| job | result | attempts | time |
-|---|---|---|---|
-| 366-line tokenizer + Pratt parser + evaluator, 32-test gate | green; 19/20 correct on edge cases the gate never tested | 2 | 146 s |
-| 567-line single file, 7 sections, 92-line contract, 75-test gate | green, 12/12 asserts | 2 | 192 s |
-| 3 files in ONE pass (types + impl + barrel), 6-test gate | green, 5/5 asserts | 1 | 10 s |
-| 6-pass batch, 252 lines over 6 modules, per-pass filtered gates | 6/6 green | 1 each | 45 s total |
-| 12 context files (188,466 chars / ~54,600 tok), 11 exact constants to recall | green, 11/11 exact | 1 | 111 s |
-| 41-line module, 6 unit tests as the gate | green | 1 | 11 s |
-| 3-pass batch, one shared whole-suite gate | FAILED — pass 1 can never go green | 6 | 36 s |
-| ask: inventory 22 Flask blueprints in a 3,650-file repo | 22/22 exact, incl. 3 multi-line calls and 6 misleading prefixes | 3 turns, 3 reads | 22 s |
-| ask: read a 70,236-char file whole (`--max-read-chars 80000`) and quote a mechanism from its middle | correct, exact quote, citation within 1 line | 4 turns, 1 read | 43 s |
-| ask: count 94 route decorators per HTTP method in the same repo | **partly wrong** — POST/PUT/DELETE/PATCH exact, GET 38 against a true 50, TOTAL 82 against 94 | 3 turns, 0 reads | 6 s |
-
-Measured 2026-09-16:
-
-| job | result | attempts | time |
-|---|---|---|---|
-| patch mode: 3 edits (new line in a function, new function after another, extended replace chain) to a 2,756-line / 153 KB `ui.html` (~43,900 tok prompt), gate = `node --check` on the inline scripts | green, 7/7 asserts, review OK, diff exactly `+9/-1`, ~309 tokens emitted | 1 | 86 s (80 s of it prefill) |
-| ask, presence penalty 0: the "printer edit lifecycle" question that looped 353x before the guards | answered, 82 citations all in range, 0 turns thrown away | 12 turns, 5 reads | 406 s |
-| ask, presence penalty 1.0: same question | answered, 42 citations all in range (1 of 6 spot-checked function lines wrong), 0 thrown away | 10 turns, 5 reads | 324 s |
-| ask, presence penalty 0: the "Bambu camera path" question that looped 313x before | answered, 91 citations in range, 0 thrown away; hit 90% context and was told to answer | 16 turns, 10 reads | 706 s |
-| ask, presence penalty 1.0: same question | answered, 76 citations in range, 0 thrown away | 20 turns, 9 reads | 836 s |
-
-Measured 2026-09-22, after the server context went from 128k to 96k and the
-grep summary landed (the two `notifications` rows are the same question before and
-after it):
-
-| job | result | attempts / turns | time |
-|---|---|---|---|
-| write: 117-line RFC 4180 CSV parser + stringifier, 31-test `bun test` gate + eslint, `--allow-dirty-gate` | green first try; review flagged a regex in `stringify` under a "no regex for parsing" rule, fix green | 1 (+1 review fix) | 30 s |
-| write, pass 2 of the same spec: add `parseCSVObjects` to that file, gate tsc + eslint + 38 tests | green; attempt 1 failed a test, attempt 2 green, review OK, `+25/-0` | 2 | 37 s |
-| ask: 4-part "how is an order created" on foxtrack (1,700 files), with a stop clause | all 4 parts right; 7 citations, 5 exact, 2 function-start lines off by a few | 9 turns, 3 reads, 7 greps | 97 s |
-| ask: "How do notifications work in this app?" — before the grep summary | answered, 6,201 chars; first grep returned 42,318 chars, context ~12,600 tok by turn 2 | 5 turns, 4 reads, 2 greps | 96 s |
-| ask: the same question after the grep summary and the "lead with the answer" rule | answered, 4,997 chars; first grep returned 3,438 chars, context ~1,560 tok by turn 2, 24,195 tok at the end | 7 turns, 6 reads, 5 greps | 82 s |
-| ask: inventory every `HandleFunc`/`Handle` route in FoxTrack-Bridge (Go), told to grep not read | 27/27 routes, every path:line exact | 2 turns, 0 reads, 2 greps | 17 s |
-
-**Read the presence-penalty rows as "no harm seen", not as proof it prevents
-loops.** Neither setting looped in these 4 runs (the new system prompt line "never
-repeat a call" and the guards changed the transcripts), so the A/B could not show
-the penalty stopping one. It kept 1.0 as the default because Qwen recommends it and
-nothing got worse. The loop guards, not the penalty, are what make a loop cheap.
-The final answer turn at ~105,000 tokens of context took 415–532 s in both
-settings; big multi-part asks spend most of their time there.
-
-Read the batch rows together: extra passes cost seconds because the model stays
-loaded, but only if each pass is gated on its own work.
-
-All delegated output above also passed a strict `tsc --noEmit` it was never gated
-on — 618 lines across 7 files, zero type errors.
-
-## Failure notes (`note=` on a SUMMARY line)
-
-| note | Fix |
-|---|---|
-| `gate already failing before any change`, and `scope` is a NEW file the gate already refers to | Re-run with `--allow-dirty-gate`. Expected, not a fault. |
-| `gate already failing before any change`, any other case | Fix the project's gate. Not the spec. |
-| `gate already failing before any change`, errors say `cannot run "<tool>"` | Wrong tool path in `verify`. |
-| `gate already failing before any change`, errors say `timed out after Ns` | The gate does not end on its own. Use the one-shot form (`vitest run`), or raise `--gate-timeout` for a gate that is slow but correct. |
-| `context file not found` | A `context` path is wrong; the report lists it. |
-| `prompt exceeds context ceiling` | Trim `context`, or lower `maxTokens`. Check for dense data — see Sizing. |
-| `still truncated at N tokens after 4 budget bump(s)` | The budget already reached 32,000 (or the room left in the context), so the file is over ~3500 lines. For an edit to an existing file, use `"patch": true`. For a new file, split across passes that write DIFFERENT files; re-splitting the same file changes nothing, because each pass re-emits it complete. |
-| `boundary violation` / `model returned a hard-boundary path` | Off limits. Hand it back to the user. |
-| `model server request failed` | The server dropped or refused the request; the note carries its reply. Check the server's log, and `ctx` against the model's real context size. |
-| `STATUS: aborted — another delegate-loop run (...) still holds the model after Ns` | Exit 3. Another run is using the server; it is named. Wait for it, or pass a larger `--lock-wait`. |
-| (none, `retries exhausted`) | Read the errors under STATUS. An assertion on text the model cannot emit verbatim, an ambiguity in the contract, or a gate that timed out on an endless loop in the generated code. |
-| `STATUS: aborted — internal error: ...` | Exit 1. A bug in the script; the message is the thrown error. |
-
-Exit codes: 0 green/answered, 1 internal error, 2 failed, 3 server or lock, 4 bad
-spec or setup.
+- **Shrink:** an edit leaving a 20+ line file under 50% of its lines is rejected and fed back.
+- **Scope:** paths outside `scope` in a reply are ignored, and the model is told.
+- **Boundary:** path tokens naming auth, migrations, RLS, security definer, entitlements, or a `.server.*` suffix are refused on scope, context and every returned path (`authMiddleware.ts` and `user-auth/` match, `author.ts` does not). Ask mode may read them.
+- **Fail-fast:** files from green passes, and the failed pass's last generation, stay on disk.
+- **Self-review:** after green, a fresh call returns `OK` or up to 5 defects. It is told to read each requirement's scope exactly (2026-10-05, agent mode: it read "up to three tiles, use the old grid" as all cases and its fix broke correct code and its tests, `review=fixed`). One fix attempt through the same gate and asserts; a failing fix is rolled back (`kept-verified`) and the findings print as `REVIEW:`. It is capped, so on hard logic it rambles; it reliably marks where the contract is ambiguous.
+- **Lock:** a waiter reports `NOTE: waited Ns`; after `--lock-wait` (1800 s, `0` = none) it aborts, exit 3. A lock over 60 s old whose pid is gone is cleared.
 
 ## Ask mode
 
-Spec: `{ "root", "ask", "readBudget"?, "maxTurns"?, "maxReadChars"?, "maxFileBytes"?, "maxTokens"?, "toolTurnTokens"?, "presencePenalty"?, "model"? }`
-or `--ask "question"` with `--root`, `--read-budget`, `--max-turns`,
-`--max-read-chars`, `--max-file-bytes`, `--max-tokens`, `--tool-turn-tokens`,
-`--presence-penalty`, `--stdin`.
+Spec: `{"root", "ask"}` plus optional `readBudget`, `maxTurns` (32), `maxSeconds` (420), `maxReadChars`, `maxFileBytes`, `maxTokens`, `toolTurnTokens`, `presencePenalty`, `model`; or `--ask` with `--root` and the matching flags, plus `--stdin`.
 
-Tools the model gets, all sandboxed to `root` (a path that escapes it returns an
-error to the model, never to the filesystem):
-
-| Tool | Cost | Limits |
+| Tool | Cost | Behaviour |
 |---|---|---|
-| `read_file(path)` | 1 read | Refuses binaries (extension list plus a null-byte sniff) and files over `maxFileBytes` (default 500,000). Over `maxReadChars` (default 40,000) it is cut to head 60% + tail 40%, and the marker names the line range it dropped. Refused, and not counted, when the result would not fit the context that is left. A repeat read returns a short note, not the file again. |
-| `list_dir(path)` | free | Directories first (symlinks followed), then files, 300 entries max. |
-| `grep(pattern, path?, glob?)` | free | ripgrep when installed (respects .gitignore, skips hidden and binary), else GNU grep with a skip list. Every line carries its file name, also for a single-file grep. Up to 200 matches come back as `path:line:text` (200 chars per line; with ripgrep 40 per file, and the reply says how many files hit that cap). **Over 200 matches the reply is only a count per file** (most first, 80 files max) plus a note to grep one path or a tighter pattern. Measured 2026-09-22: the same broad first grep (`notification` over a 1,700-file app) went from 42,318 chars to 3,438, and the context at turn 2 from ~12,600 tokens to ~1,560. |
+| `read_file(path, start_line?, end_line?)` | 1 of `--read-budget` (60; 30 until 2026-10-05, when a 7-part ask used all 30 and stalled) | Lines come back numbered (`n<TAB>text`). Refuses binaries and files over `--max-file-bytes` (500,000). A whole file over `--max-read-chars` (40,000) keeps head 60% + tail 40% and names the omitted range; a range over it stops early and says where to go on. |
+| `list_dir` | free | Directories first, 300 entries. |
+| `grep(pattern, path?, glob?)` | free | ripgrep. Up to 200 matches as `path:line:text`; over 200, per-file counts and a note to narrow. |
+| `outline(path)` | free | A file's declarations by regex (functions, classes, types, top-level constants, React hooks, Python, Go, Rust, SQL `create function/table/...`) as `line<TAB>text`, up to 400. |
 
-A list or grep result that would not fit the context that is left is cut, and says
-so.
+The system prompt carries the project layout: top-level directories by file count with their biggest subdirectories, and the root files (git's view, else a walk). Measured 2026-10-05 on a real app: the first grep went to `supabase/` instead of only `src/`.
 
-The loop: system prompt (the read budget AND the turn limit, look before you answer,
-grep first, at most 10 calls per turn, never repeat a call, answer when there is
-nothing new to look up, cite `path:line`, stop gathering at ~60% of the reads or the
-turns), then up to `maxTurns` model turns. At 60% of the turns (turn 13 of 20; not
-for runs under 6 turns) one user message tells the model how many turns are left. When the read budget is spent, `read_file` is
-withdrawn from the tool list and the model is told. On the last turn, or when the
-transcript nears 90% of the context ceiling, tools are withdrawn and the model is
-told to answer with what it has. Both of those print a `WARNING:` (`used all N
-turns`, `the context filled up`): the model did not choose to answer, so the answer
-may be partial. Temperature 0.1, presence penalty 1.0. Exit 0 on an answer, 2 on none.
+The model is told its limits, to grep first and search every directory that may hold the answer, to outline a big file and answer from the outline when it suffices, to read a file under ~800 lines whole and longer ones in ranges up to ~400 lines, to batch calls (at most 10 a turn), never repeat one, cite `path:line` from the numbers it was shown, answer short, and end with `NOT FOUND: <parts>` when part of the question is unanswered. Temperature 0.1, presence penalty 1.0, thinking off.
 
-**Sizing a question.** Measured 2026-09-16 on FoxTrack-Bridge, 6-part questions
-that read 5–10 files each:
+- A tool turn gets 1000 tokens (`--tool-turn-tokens`), so a runaway stops fast; a plain answer cut there is re-asked with `--max-tokens`.
+- A broken turn (cut off mid-call, over 10 calls, bad arguments) is dropped and retried once; a second ends tool use with a WARNING.
+- Each distinct call runs once; a repeat gets "Already done". Two turns of only repeats end tool use.
+- At 60% of the turns (runs of 6+) it is told how many are left. On the last turn, past `--max-seconds` (420, so an ask fits one foreground Bash call), or at 90% of the context, tools are withdrawn and it must answer, naming what it did not get to in a NOT FOUND line. STATUS says `answered at the turn/time/context limit`.
+- The answer turn still offers the tools (and says not to use them): the chat template puts them at the top of the prompt, so dropping them re-reads the whole transcript. Measured 2026-10-05: forced answers took 83-149 s at 49-66k tokens without tools, a natural answer 7 s at 47k with them. A tool call on the answer turn is asked again with none offered.
+- `--ask -` reads the question from stdin (a quoted heredoc keeps `$` and backticks; with `--stdin` it is refused).
+- **One more look (2026-10-08):** an answer with a `NOT FOUND:` line, given with at least half of the turns and of `--max-seconds` left, a read left, not forced, is kept in the transcript and the model is told how many turns and reads it has and to look up what it named, then answer the whole question again. Once per ask; STATUS says `continued once after NOT FOUND`, the usage log `"continued":true`. Seen 2026-10-06: a 4-part ask stopped on repeats after 7 of 32 turns and 34 s, said it had not read the files for 3 parts, and the caller then read them itself.
+- `NOT FOUND: X` becomes `WARNING: not found: X` with the fix (re-ask that part). `NOT FOUND: none` is dropped from the answer. A limit alone is no WARNING: three forced answers, 2026-10-05, were all complete.
+- The answer budget never grows and is not retried.
 
-| question | context at the end | time |
-|---|---|---|
-| one inventory (22 blueprints, 3 reads) | small | 22 s |
-| 6 parts, 5 reads | ~85k tok | 324–406 s |
-| 6 parts, 9–10 reads, one a 150 KB `ui.html` | ~105k tok | 706–836 s, of which 415–532 s was the final answer alone |
+## Agent mode
 
-Those two big rows ran with a 128k server context. The ceiling is 98,304 now, so a
-transcript like the last one is told to answer at ~88k tokens (90%) instead of
-running on, and the report carries `WARNING: the context filled up`. Split such a
-question; do not raise `--ctx`.
+`--agent "<task>"` (`--agent -` reads it from stdin) or a spec `{"root", "agent"}` plus optional `assert`, `verify`, `fix`, `maxTurns` (60 per round), `maxSeconds` (480 for the whole run), `review`. Flags: `--verify "cmd args"` (repeatable, split on spaces, program found on PATH; with `--agent` only), `--max-turns`, `--max-retries` (2 more rounds), `--max-seconds`, `--no-review`, `--gate-timeout`.
 
-Launch asks one at a time: three at once cost one of them 326 s of waiting before
-the run lock existed.
+- **A gate that already fails (2026-10-08):** 2 of 6 real agent runs (two apps, 2026-10-05) stopped in 1 s with `gate already failing before any change`: the caller had changed a shared file on purpose and handed the broken callers to the agent. Now the pre-flight errors are the baseline. They go to the agent after the task ("Fix the ones this task is about and leave the rest", up to 4,000 chars). After each round a tsc error counts when it is new (path, code and message, line and column aside, as a multiset) or in a file the agent changed; any other gate section counts unless it reads as before, numbers aside. What is left out is reported: `WARNING: the gate already failed before the run; N of those error(s) remain in files the agent did not change: <files> (not counted against it).` A gate that cannot run or times out still stops the run (`gate cannot run`).
 
-**Loop guards.** Seen 2026-09-16 in FoxTrack-Bridge: after reading a 145,000-char
-file, the model emitted `read_file({"path":"mqtt/mqtt.go"})` 353 times in one turn
-until the 8000-token budget cut it off mid-call. The old loop ran every call, kept
-the half-written call, and sent a ~3.7M-token prompt; the server answered HTTP 500.
-The guards:
+- **A private copy (2026-10-05, after a real run):** the caller kept editing the project during a background agent run. The snapshot diff counted the caller's edits as the agent's, the review listed them as defects ("the contract said do not touch any other file"), and the fix round was told to undo them; it ran 25+ min until the caller stopped it. Now the run copies the project's files (git's view: tracked and untracked, not ignored) to `$TMPDIR/delegate-agent-*` and symlinks what git ignores (`node_modules`, `.next`, `.env`, `data/`), so the gate runs as in the project (probed on a real app: tsc pre-flight clean in the copy, 193 files in ~1 s). The agent, gate, asserts and review all work in the copy. At the end each changed file goes into the project only if the project's file is still as it was at the start; else a `CONFLICT:` line names it, the caller's version stays, and the copy is kept for the agent's version. Writes through the symlinks still reach the project.
+- **Time limit:** `--max-seconds` (480) covers every round, the extra rounds and the review; a round in progress at the limit is killed and its edits checked as they are. Under 60 s left: no new round, no review, no review fix; each says so in a WARNING. Out of time without green: `STATUS: failed — time limit (Ns) reached`.
 
-- **Small tool-turn budget.** A turn that offers tools gets `toolTurnTokens`
-  (default 1000), so a loop stops in seconds. When such a turn ends in plain text
-  cut off by that budget, it is a long answer, not a loop: the same turn is asked
-  again with `maxTokens`. That costs the first 1000 tokens again (about 20 s); the
-  prompt itself is prefix-cached.
-- **Broken turns are thrown away.** A turn is broken when it is cut off while
-  calling tools, makes more than 10 calls, or holds a call whose arguments are not
-  a JSON object. It never enters the transcript. The turn is retried once with a
-  note saying why. If the retry breaks too, tools are withdrawn and the model is
-  told to answer; the report gets a `WARNING:`. Both count as `turn(s) thrown away`.
-- **Each distinct call runs once.** Duplicates inside a turn are dropped from the
-  transcript. A call repeated from an earlier turn gets "Already done in an earlier
-  turn ..." instead of the result. Calls are compared after normalising the path
-  (`./a.ts` = `a.ts`, a missing path = `.`). Both count as `repeated call(s)
-  skipped`.
-- **Repeats end tool use.** From the usage log, 2026-09-15 to 09-20: 7 of 13 asks on
-  FoxTrack-Bridge and foxtrack ran all 20 turns (158–947 s), three of them with 1, 16
-  and 20 repeated calls. The model had nothing new to look up and still did not
-  answer. Now the repeat note ends with "If you have nothing new to look up, answer
-  now in plain text", and 2 turns in a row whose every call repeats an earlier one
-  withdraw the tools and ask for the answer. STATUS then says `tool use ended on
-  repeats`; it is not a WARNING, because nothing was left unread. A turn that mixes a
-  repeat with a new call does not count. Measured 2026-09-22 on the real model: in
-  4 asks, two of them loose questions of the kind that ran 20 turns before, the
-  model answered on its own by turn 9 at the latest, and the guard never had to
-  fire. It stays as the backstop.
-- **Prompt size before every call.** If `prompt + maxTokens` would pass `ctx`, the
-  call is not sent and the run fails with `prompt ... exceeds the ... context
-  ceiling`. Tool results are sized against the room left, so this is a backstop.
-- **Presence penalty 1.0.** Qwen's guidance for Qwen3 is that greedy-like decoding
-  can repeat without end, and a presence penalty counters it. Measured in the 2026-09-16 table under "Model and sizing": no harm seen, but no loop occurred in either arm, so it is not proven to prevent one.
+- **The agent:** `claude -p --bare --restricted --strict-mcp-config --model <model> --tools Bash,Edit,Read --disallowedTools "Bash(git:*),Bash(deno:*),Bash(bun:*),..." --permission-mode acceptEdits`, with no Bash allowlist, and a system prompt that gives it the absolute project root (with a 120-char root it mistyped paths in Read). git is denied because `git log`/`git show` pass the read-only check and the agent spent ~15 of 54 calls in history on E1; denied, it gets "Permission ... denied" and stops trying (probed with the fake model; `rg` still runs).
+- **Runners denied too (2026-10-08):** deno, bun, bunx, npx, npm, pnpm, yarn, node, tsc, eslint, prettier, vitest, jest, python, python3, pytest, cargo, go, make. They only ever got "This command requires approval", which the agent took as worth another try: 30 of 122 turns went on `deno check` in a real run (2026-10-05), 6 on `bun test` in another. Denied, it tried once on E1 and said so in its reply.
+- **Batching:** the prompt tells it to make all the calls it needs in one reply. None of six agent transcripts before (2026-10-05) had two tool calls in one reply. E1 round 1 after: 21-30 turns, 68-256 s (before: 31-46 turns, 139-231 s), n=3.
+- **Bash, probed 2026-10-05 on Claude Code 2.1.289 with a scripted fake model:** with no allowlist, Claude Code's own read-only check runs `rg -n`, `rg -l`, `rg -g`, `grep -n`, `find -name`, `ls -R`, `head`, `tail`, `wc` and `sed -n 1,2p`, and refuses `rg --pre prog`, `rg --files` and `sed -n 1w file`. The old allowlist (`Bash(rg:*)`, `Bash(sed -n:*)`) ran both of those. acceptEdits also runs `touch`, `rm`, `mkdir`, `cp` and `>` inside the root, allowlist or not, and `--disallowedTools "Bash(rm:*)"` did not stop them; in the copy these touch only the copy, except through the symlinks to ignored entries (known gap). This build has no Grep or Glob tool: `--tools Read,Edit,Grep,Glob` sends only Read and Edit, and an agent run that way guessed paths with Read for 40 turns. Under `-p`, Edit works only in acceptEdits mode.
+- A clean environment: the caller's `CLAUDE_*` settings, OAuth and hooks never reach it. `DELEGATE_CLAUDE_BIN` replaces the binary (the tests use `test/fake-claude.ts`).
+- **The relay:** an in-process server on a free port between Claude Code and the server's `/v1/messages`. Claude Code sends `role: "system"` messages inside `messages` (the date, reminders); the Qwen template answers them with HTTP 500 "System message must be at the beginning". The relay turns each into a user turn wrapped in `<system-reminder>`, in place. It also sets `chat_template_kwargs: {enable_thinking: false}` on every request (this wins over a `thinking` field, probed): with thinking, each turn at an 86K context streamed 140-470 KB and took 27-72 s.
+- **Checks:** a snapshot of the copy's text files before the run; afterwards the changed files are what it touched. Edits to boundary paths are reverted and the agent is told. Then `fix` or `eslint --fix`, the gate on the changed files (tsc + eslint with a `tsconfig.json`, else `verify`, else none and a WARNING), the asserts (unpinned ones over the changed files), and a review of the diffs. Failures go back with `--resume` into the same session.
+- **Out of turns but green (2026-10-08):** one more round: finish what is left, or change nothing. Rolled back if not green. The `used all N turns` WARNING prints only when the last round ended on the limit. E2 (a 2-file sku change) and a real 4-file run both went green on a round that used all 60 turns, with no sign whether work was left.
+- **Review, report only (2026-10-08):** findings print as `REVIEW: pass=agent found (not applied; ...)` and `review=found`; no fix round. Its fixes made things worse each time they were examined: on E1 it "fixed" correct code and tests; on E2 two of two fixes rewrote a deliberate choice, one claiming code was missing that was in the diff. Write mode keeps its review fix.
+- **Assert check (2026-10-08):** once green, if old test asserts lost their values (the REMOVED ASSERTS rule), one more round sends the agent each old assert with its `now:` form: name the task words that ask for the change, or put the old behaviour and the old assert back. A round that does not come back green is rolled back. E1, thinking off, before: 4 of 8 runs wrong (the 4+ tile grid changed, its assert rewritten, review OK every time). After: 3 of 3 right; one of them was wrong after round 1 and the check put the old grid back (162 s, 12 turns; that run then had no time left for the review).
+- **Thinking while planning, tried 2026-10-08 (`DELEGATE_AGENT_THINK=plan|on`, experiment only):** thinking on until the agent's first Edit. Claude Code asks for a big thinking budget, so turns took 57-106 s (up to 1.1 MB streamed); with the relay capping it at 1024 tokens (`thinking: {type: "enabled", budget_tokens}` maps to llama-server's per-request reasoning budget), round 1 still took 297 s and 439 s (36 and 50 turns). Both runs' code was right, but the second ran out of the 480 s. Off by default; the assert check is cheaper.
+- **Report:** `SUMMARY: pass=agent ... turns=N`, `AGENT:` its final reply on one line (600 chars), any `WARNING:`, `REMOVED ASSERTS:` (assert statements from existing test files, `expect(`/`assert`, gone after the change, up to 12, each with its closest new statement as `now:`; one whose string and number values all still appear in a single new assert, a string also inside a longer one, is only counted as reshaped: on 2026-10-05 all 11 listed lines of two real runs were such reshapes. On the wrong E1 run of 2026-10-08 it lists `expect(tileGridClass("auto", 6)).toContain("2xl:grid-cols-3")` with `now: ...toBe("sm:grid-cols-2 2xl:grid-cols-4")`), `REVIEW:`, then STATUS and, on failure, `FIX:` and the head of the errors.
+- **Measured 2026-10-01**, a 2-file job in a real app from a 1,538-char task (write mode needed a 2,351-char spec): green in round 1, 31 turns, 413 s with the review (write mode: 153 s); `eslint --fix` fixed the one prettier miss; one harmless deviation from the task (the after-save calls inside the save's `try`) that the review passed. Report 330 chars. Claude Code's `--bare` prompt is ~300 chars plus three tool schemas, so a round starts fast.
 
-- **Listing is reliable; counting is not.** With reasoning off, a total over
-  roughly 25 items drifts even when grep handed the model every match. Measured:
-  a 94-item route count came back as 82, with the error entirely in the largest
-  bucket (GET 38 vs 50) while the four smaller buckets were exact. Ask for the
-  list and count it yourself, or verify the total with your own `grep -c`.
-- **`readBudget` is a cap, not a target.** The 22-blueprint inventory used 3 of 40.
-  Raise it freely; a high budget costs wall-clock only if the model spends it.
-- **`maxReadChars` is the lever that matters for big files.** At the default 40,000
-  a 70 KB source file still loses its middle. Pass `--max-read-chars 80000` (or
-  more) to read it whole — measured working, with correct recall from the middle.
-- **The answer budget does not grow.** `maxTokens` (default 8000) caps the answer;
-  a `finish_reason: length` is not retried, it prints a `WARNING:` and a truncated
-  answer. For a long inventory pass `--max-tokens 16000` up front.
-- **Turns are cheap.** llama-server prefix-caches the KV, so an appended-to
-  transcript re-prefills only its new tail. Measured: an identical 3,508-token
-  prompt sent twice gave `prompt_n 3508 / cache_n 0`, then `prompt_n 4 / cache_n 3504`.
+## Failure notes and exit codes
 
-Boundary paths (auth, migrations, ...) are readable in ask mode. The boundary
-protects against writes, and an inventory of auth checks needs to read them.
+A failed write report is SUMMARY lines, `STATUS: failed — <note>`, a `FIX:` line, and the first 2,500 chars of the last errors (the log keeps them whole).
 
-## Bookkeeping
+| note | FIX says |
+|---|---|
+| `gate cannot run` | `cannot run`: fix the verify path. `timed out`: the gate never ends (watch mode, a prompt), or raise `--gate-timeout`. |
+| `context file not found` | Fix the path in `context`, or remove it. |
+| `prompt exceeds context ceiling` | Trim `context`, or split the scope across passes. |
+| `still truncated ... after N budget bump(s)` | Split the edits across passes; split a huge new file into several. |
+| `boundary violation`, `model returned a hard-boundary path` | Off limits; write it yourself or hand it to the user. |
+| `model server request failed` | The error is the server's reply; check the server's log, and `ctx` against the model's real context size. |
+| `errors only outside scope: <files>` | Add those files to `scope` and say what changes there, or tell the task to keep the API they use. |
+| `same errors 3 attempts in a row` | Say the fix in the task (a name, a type, an import), or add the file the errors point at to scope. |
+| none (`retries exhausted`) | An ambiguous contract, or an assert on text it cannot emit verbatim. Tighten and re-run with `--from`. |
 
-Every run appends one line to `~/.local/state/delegate-to-local/usage.jsonl` (`mode`, status,
-and for write: passes, attempts, files, `patch`; for ask: turns, reads, greps,
-`answerChars` (what the caller pays for in its own tokens), `ctxTok` (the transcript
-size at the end, what the model paid for), and
-`discarded` / `repeats` / `stalled` when a loop guard fired, `forced` (`turns` or
-`context`) when the answer was forced, `maxTurns`, and the first 200 chars of the
-`question`; for a failed write, `note`; `waited` when the run queued; elapsed) so the
-offloading stays measurable and the next round of tuning can see which questions
-run long. `DELEGATE_USAGE_LOG=<file>` redirects it; the
-test suite uses that so test runs never land in the real history.
+`STATUS: aborted` (setup) with: `still holds the model after Ns` (exit 3: another run, named; wait or raise `--lock-wait`), `cannot reach the model server` (exit 3: the server is down or elsewhere), `internal error` (exit 1: a script bug).
 
-## Testing the script itself
+Exit codes: 0 green/answered, 1 internal error, 2 failed, 3 server or lock, 4 bad spec or setup.
 
-`test/run.sh` in the skill directory runs 188 deterministic tests against a scripted
-mock server on port 18081 — no local model and no GPU needed, about 30 seconds. `bun run
-typecheck` in the same directory type-checks the script. The mock serves two model
-ids and a `/props` endpoint; the tests pick a model through `DELEGATE_MODEL`, ignore
-your config file, and redirect the usage log and the lock directory, so they run the
-same on every machine and never touch a real run.
+## Measured on Ternary Bonsai 2 27B (24 GB GPU)
+
+- Prefill 800-950 tok/s. New code 90-135 tok/s. Re-emitting text already in the prompt 175-270 tok/s. About 10 tokens per line of code.
+- 2026-10-01, replay of a real commit (2 files, one 2,300 lines, patch mode): before `eslint --fix`, green on attempt 2 (attempt 1 failed one prettier rule), report 517 chars; after, attempt 1, report 357 chars, 162 s, code matches the commit. The same job from a 2,351-char contract (names, not code) instead of 4,138 chars: green on attempt 1, 153 s, equally correct.
+- 2026-10-01, ask with line ranges and line numbers vs head/tail only: an 18-function inventory of the 2,300-line file 26 s / 6 turns vs 36 s / 9 turns (same 16/18, both missed the two `async function`s); a 3-symbol "where is it defined" 17 s / 8 turns vs 39 s / 13 turns, all exact in both.
+
+- 2026-10-05, a real app, old vs new ask (n=1 each): invoice numbering, new found the newest migrations in 93 s, old stalled on repeats; email senders, new also found the server-side senders and the cron job (308 s vs 207 s); a 25-function inventory, the same list in 21 s vs 95 s once the answer turn kept the tools and the model answered from `outline`.
+- 2026-10-05, a 3-file dashboard change (E1): a 3-pass write spec green in one run, 209 s (it had failed at pass 2 on the old pre-flight); agent mode from the user's words plus file hints, green, logic identical to the commit, 14-23 min (thinking at an 86K-token context dominates; now off, see Agent mode).
+- 2026-10-05, E1 agent mode with thinking off (relay), n=2: 205 s and 267 s end to end (round 1: 151 s and 196 s, 40 turns each, both at the old cap), vs 1,034-1,383 s with thinking. Run 1 correct (it also moved Active orders up in the widget list: no visible change). Run 2 changed the 4+ tile grid too, rewrote the old `tileGridClass("auto", 6)` assert to match, gate green, review OK. Replayed through the review with the removed asserts listed and "quote the task words that require each": run 2 still OK, run 1 a rambling false finding. So removed asserts go to the report, not the review. Three more runs: 1 more wrong (2 of 5 in all), and the report lines named the rewritten assert in both wrong runs. Adding "a rule for one case leaves the other cases as they are; keep every existing test assert unless the task changes the behaviour it checks" to the agent prompt made it worse: 3 of 5 wrong, 312-754 s, one round of 60 turns with no edit at all (the task does change one old assert). Removed.
+- 2026-10-05, Claude's side, Sonnet as the caller: the same change done directly cost 112K tokens; with the old docs and write mode, 138K, because it read the files in full to write an 8,800-char spec. Three asks with the old docs cost 91K, much of it re-reading cited lines.
+
+## Testing the script
+
+In the skill directory: `bun run typecheck`, and `test/run.sh` (deterministic, against a mock server; no model or GPU).

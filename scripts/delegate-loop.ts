@@ -2,14 +2,17 @@
 /**
  * delegate-loop — hand work to a local model and print a short report.
  *
- * Two modes:
+ * Three modes:
  *   write  a spec with "task"/"scope" (or "passes"): the model writes the scope
- *          files of each pass (whole files, or SEARCH/REPLACE edits with
- *          "patch": true), the script gates them, the model reviews them, errors
- *          are fed back, and nothing is committed.
+ *          files of each pass (SEARCH/REPLACE edits when every scope file already
+ *          exists, whole files when one is new; "patch" overrides), the script gates
+ *          them, the model reviews them, errors are fed back, and nothing is committed.
  *   ask    a spec with "ask" (or --ask "question"): the model explores the project
  *          with read_file / list_dir / grep and answers. Nothing is written. File
  *          contents stay in the local model, not in the caller's context.
+ *   agent  a spec with "agent" (or --agent "task"): headless Claude Code on the local
+ *          model finds and edits the files in a copy of the project; the script gates,
+ *          checks and reviews the change, then copies it back.
  *
  * One run at a time per server: the server has one slot, so a second run waits on
  * a lock file and says who it is waiting for.
@@ -23,17 +26,19 @@
  *   --model NAME         model id (else spec.model, DELEGATE_MODEL, the config file, the only served model)
  *   --url URL            server base URL (else DELEGATE_URL, the config file, http://127.0.0.1:8080)
  *   --max-retries N      write: retries after the first attempt (default: 5)
- *   --max-tokens N       Generation budget per model call (default: 8000; write mode auto-grows it)
- *   --ctx N              Server context ceiling, checked before every model call (else DELEGATE_CTX, the config file, the server's /props, 32768)
+ *   --max-tokens N       Generation budget per model call (default: 8000). A floor: a full-file write pass
+ *                        raises it to fit re-emitting its existing files, and truncation doubles it, up to 65536
+ *   --ctx N              Context ceiling, checked before every model call (else DELEGATE_CTX, the config file, the server's /props, 32768)
  *   --log FILE           Write progress to FILE instead of stderr. stdout is then the report only.
  *   --lock-wait N        Seconds to wait for another run to finish (default: 1800; 0 = do not wait)
  *   --diff               write: print a unified diff of every file written, after the report
  *   --no-review          write: skip the model's self-review pass
- *   --allow-dirty-gate   write: continue even if the gate already fails on the UNCHANGED tree
  *   --gate-timeout N     write: seconds one gate command may run before it is killed (default: 300; 0 = no limit)
  *   --ask QUESTION       ask mode without a spec file
- *   --read-budget N      ask: max read_file calls (default: 15; list_dir and grep are free)
+ *   --read-budget N      ask: max read_file calls (default: 60; list_dir and grep are free)
  *   --max-turns N        ask: max model turns (default: 20)
+ *   --max-seconds N      ask: answer with what it has after N seconds (default: 420);
+ *                        agent: stop the agent after N seconds in all (default: 480)
  *   --max-read-chars N   ask: per-file char cap before head/tail truncation (default: 40000)
  *   --max-file-bytes N   ask: refuse to read files larger than this (default: 500000)
  *   --tool-turn-tokens N ask: generation budget of a turn that may call tools (default: 1000)
@@ -43,7 +48,7 @@
  *
  * Spec (JSON), ask mode:
  *   { "root": "/abs/path", "ask": "List every env var read via process.env, file:line",
- *     "readBudget": 15, "maxTurns": 20 }
+ *     "readBudget": 30, "maxTurns": 20 }
  *
  * Spec (JSON), write mode, one pass:
  *   {
@@ -58,9 +63,9 @@
  *     ],
  *     "verify": [["/usr/bin/python3", "-m", "py_compile", "x.py"]],  // custom gate; replaces tsc+eslint
  *     "eslintScope": ["src/utils/money.ts"],     // optional, defaults to scope
- *     "maxTokens": 4000,                         // optional
+ *     "maxTokens": 4000,                         // optional floor; rarely needed, see below
  *     "allowShrink": false,                      // optional, see shrink guard
- *     "patch": false,                            // optional, SEARCH/REPLACE edits instead of whole files
+ *     "patch": false,                            // optional; unset = true when every scope file exists
  *     "review": true,                            // optional, default true
  *     "model": "my-model"                        // optional
  *   }
@@ -74,17 +79,24 @@
  * The loop, per pass:
  *   1. boundary check      scope/context may not name auth, migrations, RLS, .server.*, entitlements
  *   2. gate pre-flight     the gate must already pass on the unchanged tree
- *   3. generate            the model returns COMPLETE files in <<<FILE>>> blocks, or with
- *                          "patch": true, <<<EDIT>>> SEARCH/REPLACE blocks applied to the
- *                          original file (all or nothing)
+ *   3. generate            patch mode (the default when every scope file exists): <<<EDIT>>>
+ *                          SEARCH/REPLACE blocks applied to the original file (all or nothing);
+ *                          full mode (a scope file is new, or "patch": false): COMPLETE files
+ *                          in <<<FILE>>> blocks
  *   4. shrink guard        an edit that drops >50% of an existing file is rejected
- *   5. gate + asserts      tsc + scoped eslint (or `verify`), then the contract checks
+ *   5. gate + asserts      eslint --fix (or `fix`), tsc + scoped eslint (or `verify`), then the contract checks
  *   6. self-review         a fresh model call reviews the file (a diff, in patch mode)
  *                          against the contract; findings get one fix attempt, and a fix
  *                          that fails the gate is rolled back to the verified version
  *   Steps 3–5 repeat with the errors fed back until green or retries run out. Before
  *   every call the prompt is checked against --ctx; the oldest retries are dropped
  *   from the transcript to make it fit.
+ *
+ * Budget: a full-file pass re-emits every file it changes (about 10 tokens per line of
+ * code), so before the first call its budget is sized to hold the existing scope files whole:
+ *   max(maxTokens, min(ceil(existingScopeChars / 3.2 * 1.25) + 3000, 65536))
+ * A truncated reply doubles the budget (up to 65536) without spending a retry. Patch
+ * passes keep maxTokens as given. Budget plus prompt must fit --ctx, or the pass is refused.
  *
  * Ask mode guards: a turn that may call tools gets a small budget
  * (--tool-turn-tokens). A turn that is cut off, makes more than 10 calls, or holds a
@@ -108,13 +120,14 @@
 import {
   existsSync, mkdirSync, openSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync, writeSync, appendFileSync,
 } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { dirname, extname, join, relative, resolve, sep } from "node:path";
 
 // Settings, first match wins: flag > environment > config file > detection > built-in.
 //   url    --url    DELEGATE_URL    "url"    else http://127.0.0.1:8080
 //   model  --model  DELEGATE_MODEL  "model"  else the only model the server lists
+//          (a spec's "model" sits between --model and DELEGATE_MODEL)
 //   ctx    --ctx    DELEGATE_CTX    "ctx"    else the server's /props n_ctx, else 32768
 const CONFIG_PATH = process.env.DELEGATE_CONFIG
   || join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "delegate-to-local", "config.json");
@@ -123,8 +136,15 @@ const FALLBACK_CTX = 32_768;
 const PROBE_TIMEOUT_MS = 300_000; // behind llama-swap, /props loads the model first
 const DEFAULT_MAX_RETRIES = 5;
 const DEFAULT_MAX_TOKENS = 8000;
-const DEFAULT_READ_BUDGET = 15;
-const DEFAULT_MAX_TURNS = 20;
+// 30 was too few to map a whole module (a real app, 2026-10-05: read 30 files, still had parts to go).
+// The time limit below still bounds an ask.
+const DEFAULT_READ_BUDGET = 60;
+// Turns are cheap (1-6 s each with the prompt prefix cached); the time limit below is what
+// bounds an ask. Measured 2026-10-05: three asks on a real app all used 20 turns and were right.
+const DEFAULT_MAX_TURNS = 32;
+// An ask must end inside one foreground Bash call (10 min), so the caller reads its answer
+// in the same turn instead of waiting for a background notice and reading a file.
+const DEFAULT_ASK_SECONDS = 420;
 const DEFAULT_MAX_READ_CHARS = 40_000;
 const DEFAULT_MAX_FILE_BYTES = 500_000;
 // One line per run. Tests point DELEGATE_USAGE_LOG at a temp file so they never
@@ -141,6 +161,13 @@ const LOCK_STALE_MS = 60_000;     // an untouched lock whose pid we cannot see i
 const TICKET_STALE_MS = 10_000;   // a waiter touches its queue ticket every poll
 
 const GEN_TEMPERATURE = 0.2;
+// Qwen3's thinking-mode setting. A retry that only repeats attempt 1's mistake needs some spread.
+const RETRY_TEMPERATURE = 0.6;
+const ERROR_CONTEXT_LINES = 3; // numbered lines shown above and below each error location on a retry
+const MAX_ERROR_LOCATIONS = 10;
+const SAME_ERRORS_STOP = 3;    // this many attempts in a row with the same errors end the pass
+const REPEAT_TASK_AFTER_CHARS = 40_000; // files longer than this get the task repeated after them
+const REPEAT_TASK_MAX_CHARS = 3000;     // a longer task is pointed back to, not repeated
 const REVIEW_TEMPERATURE = 0.1;
 const ASK_TEMPERATURE = 0.1;
 // Qwen: near-greedy decoding can repeat without end; they suggest a presence penalty.
@@ -151,21 +178,44 @@ const MAX_TOOL_CALLS_PER_TURN = 10;
 // Seen 2026-09-18/20: asks ran all 20 turns with 16-20 repeated calls. The model had
 // nothing new to look up but never answered. Turns that only repeat calls end tool use.
 const STALL_TURNS = 2;
+// Seen 2026-10-06: a four-part ask stopped on repeats after 7 of 32 turns and 34 of 420 s, and
+// answered parts 2-4 with "I had not read the files" and a NOT FOUND line. Claude then read the
+// files itself. An answer with a NOT FOUND line, given with at most this fraction of the turns
+// and of the time used, gets one more round of tool use.
+const CONTINUE_IF_USED_UNDER = 0.5;
 const TURN_NUDGE_AT = 0.6;      // fraction of the turns used before the model is told how many are left
 const TURN_NUDGE_MIN_TURNS = 6; // no nudge for a run this short
 const DEFAULT_GATE_TIMEOUT_S = 300;
 const REVIEW_DIFF_CONTEXT = 8;
 const REVIEW_MAX_TOKENS = 1500;
 const REQUEST_TIMEOUT_MS = 1_800_000; // 30 min; safe because chat() streams
+// Thinking models (Bonsai 2, Qwen3.x served with --reasoning on). Write mode keeps thinking: measured
+// 2026-09-25, Bonsai 2 failed a parser pass and a CSV pass with it off and passed both with it on. Thinking
+// counts against max_tokens, so write-mode calls get this much extra room (match the server's
+// --reasoning-budget). Ask and agent mode turn thinking off per request, because thinking eats their small
+// tool-turn budgets. A server that does not think ignores both.
+const THINK_HEADROOM = 4096;
 const MAX_ERROR_CHARS = 12_000;
+// The caller reads the report in its own tokens: it gets the head of the last errors,
+// which is what a contract fix needs; the log keeps them whole.
+const REPORT_ERROR_CHARS = 2500;
 const MAX_REVIEW_CHARS = 1500;
 const CHARS_PER_TOKEN = 3.5; // rough, for the prompt-size pre-flight only
-const PREFILL_TOK_PER_SEC = 380;
+// Measured prefill (Bonsai 2 27B, 24 GB GPU): ~1000 tok/s on a short prompt, ~600 at 32k, ~267 at 131k.
+// For the log estimate only.
+const PREFILL_TOK_PER_SEC = 600;
 const SHRINK_FLOOR = 0.5; // an edited file may not drop below this fraction of its lines
 const SHRINK_MIN_LINES = 20;
 const TRUNCATION_GROWTH = 2;
 const MAX_BUDGET_BUMPS = 4;
-const MAX_TOKEN_CEILING = 32_000;
+const MAX_TOKEN_CEILING = 65_536;
+// A full-file pass sizes its first budget to re-emit the existing scope files whole:
+// ceil(chars / REEMIT_CHARS_PER_TOKEN * REEMIT_MARGIN) + REEMIT_EXTRA_TOKENS, so a re-emit
+// never truncates on the first attempt. Re-emitted text runs ~430 tok/s here (speculative
+// decoding drafts it from the prompt), so a big budget costs little when it is used.
+const REEMIT_CHARS_PER_TOKEN = 3.2;
+const REEMIT_MARGIN = 1.25;
+const REEMIT_EXTRA_TOKENS = 3000;
 
 // ---------------------------------------------------------------------------
 // Logging. Progress goes to stderr, or to --log FILE. The report goes to stdout.
@@ -261,6 +311,8 @@ interface PassSpec {
   eslintScope?: string[];
   /** Custom gate: argv arrays run in root, all must exit 0. Replaces tsc+eslint. */
   verify?: string[][];
+  /** Formatters run after each write, before the gate; exit codes ignored. Default gate: eslint --fix. */
+  fix?: string[][];
   assert?: AssertSpec[];
   maxTokens?: number;
   allowShrink?: boolean;
@@ -280,9 +332,9 @@ function isStringArray(v: unknown): v is string[] {
   return Array.isArray(v) && v.every((s) => typeof s === "string");
 }
 
-const PASS_KEYS = ["name", "task", "scope", "context", "assert", "verify", "eslintScope", "maxTokens", "allowShrink", "patch", "review"];
-const PASS_DEFAULT_KEYS = ["verify", "eslintScope", "maxTokens", "allowShrink", "patch", "review"];
-const ASK_KEYS = ["ask", "root", "model", "readBudget", "maxTurns", "maxReadChars", "maxFileBytes", "maxTokens", "toolTurnTokens", "presencePenalty"];
+const PASS_KEYS = ["name", "task", "scope", "context", "assert", "verify", "fix", "eslintScope", "maxTokens", "allowShrink", "patch", "review"];
+const PASS_DEFAULT_KEYS = ["verify", "fix", "eslintScope", "maxTokens", "allowShrink", "patch", "review"];
+const ASK_KEYS = ["ask", "root", "model", "readBudget", "maxTurns", "maxSeconds", "maxReadChars", "maxFileBytes", "maxTokens", "toolTurnTokens", "presencePenalty"];
 
 /**
  * A misspelt key must not pass in silence: "asserts" for "assert" gives a green
@@ -340,6 +392,10 @@ function validatePass(p: Partial<PassSpec>, where: string, extraKeys: string[] =
       p.verify.every((c) => isStringArray(c) && c.length > 0);
     if (!ok) die(`${where} "verify" must be a non-empty array of argv arrays, e.g. [["/usr/bin/node","--check","x.js"]]`, 4);
   }
+  if (p.fix !== undefined) {
+    const ok = Array.isArray(p.fix) && p.fix.every((c) => isStringArray(c) && c.length > 0);
+    if (!ok) die(`${where} "fix" must be an array of argv arrays, e.g. [["/usr/bin/ruff","format","x.py"]]`, 4);
+  }
   if (p.assert !== undefined) {
     if (!Array.isArray(p.assert)) die(`${where} "assert" must be an array`, 4);
     const scope = dedupe(p.scope);
@@ -386,6 +442,7 @@ function expandPasses(spec: TaskSpec): PassSpec[] {
   rejectUnknownKeys(spec, ["root", "model", "passes", ...PASS_DEFAULT_KEYS], "spec (top level, next to \"passes\")");
   return spec.passes.map((p, i) => validatePass({
     verify: spec.verify,
+    fix: spec.fix,
     eslintScope: spec.eslintScope,
     maxTokens: spec.maxTokens,
     allowShrink: spec.allowShrink,
@@ -445,13 +502,15 @@ async function chat(
   url: string,
   tools?: ToolDef[],
   sampling: Record<string, number> = {},
+  think = true,
 ): Promise<ChatResult> {
   const started = Date.now();
   const res = await fetch(`${url}/v1/chat/completions`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
-      model, messages, max_tokens: maxTokens, temperature, stream: true, ...sampling,
+      model, messages, max_tokens: think ? maxTokens + THINK_HEADROOM : maxTokens, temperature, stream: true, ...sampling,
+      ...(think ? {} : { chat_template_kwargs: { enable_thinking: false } }),
       ...(tools && tools.length > 0 ? { tools } : {}),
     }),
     signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
@@ -664,7 +723,12 @@ function applyEdit(content: string, search: string, replace: string): { content:
   const probe = needle[anchor].trim();
   const near = lines.flatMap((l, i) => (l.trim() === probe ? [i] : [])).slice(0, 3);
   if (near.length === 0) {
-    return { error: `SEARCH was not found. No line in the file matches its first line:\n    ${probe}\n  Copy SEARCH exactly from the current file.` };
+    const c = closestLine(lines.join("\n"), needle.join("\n"));
+    if (!c) return { error: `SEARCH was not found. No line in the file matches its first line:\n    ${probe}\n  Copy SEARCH exactly from the current file.` };
+    const from = Math.max(0, c.n - 3);
+    const to = Math.min(lines.length, c.n + Math.min(needle.length, 10) + 1);
+    const window = lines.slice(from, to).map((l, k) => `${String(from + k + 1).padStart(6)}| ${l}`).join("\n");
+    return { error: `SEARCH was not found. No line in the file matches its first line:\n    ${probe}\n  The most similar part of the current file:\n${window}\n  Copy SEARCH exactly from the current file.` };
   }
   const windows = near.map((i) => {
     const from = Math.max(0, i - 1);
@@ -768,31 +832,123 @@ function hasEslintConfig(root: string): boolean {
   return false;
 }
 
+/**
+ * Runs the formatters on the scope files the model just wrote, before the gate: the
+ * spec's `fix` commands, or `eslint --fix` under the default gate. A model writes code
+ * that is right but not formatted the way prettier/prettier wants, and feeding those
+ * errors back burned every retry on whitespace. Exit codes are ignored: whatever
+ * the fix leaves broken, the gate reports. Returns the files it changed.
+ */
+async function autoFix(root: string, pass: PassSpec, scope: string[], eslintTargets: string[], timeoutMs: number): Promise<string[]> {
+  const cmds = pass.fix ?? (pass.verify || !hasEslintConfig(root) ? [] : (() => {
+    const files = eslintTargets.filter((p) => scope.includes(p) && existsSync(resolveWithinRoot(root, p)));
+    return files.length > 0 ? [["bunx", "eslint", "--fix", "--no-error-on-unmatched-pattern", ...files]] : [];
+  })());
+  if (cmds.length === 0) return [];
+  const before = new Map<string, string | null>();
+  for (const p of scope) {
+    const abs = resolveWithinRoot(root, p);
+    before.set(p, existsSync(abs) ? await readFile(abs, "utf8") : null);
+  }
+  for (const cmd of cmds) {
+    const r = await runCommand(cmd, root, timeoutMs);
+    if (!r.ok && /^cannot run /.test(r.output)) log(`  fix: ${r.output.split("\n")[0]}`);
+  }
+  const changed: string[] = [];
+  for (const [p, body] of before) {
+    const abs = resolveWithinRoot(root, p);
+    const now = existsSync(abs) ? await readFile(abs, "utf8") : null;
+    if (now !== body) changed.push(p);
+  }
+  if (changed.length > 0) log(`  ${pass.fix ? "fix" : "eslint --fix"} changed: ${changed.join(", ")}`);
+  return changed;
+}
+
 /** Runs the gate and returns the failing sections (empty means green). */
 async function runGate(root: string, pass: PassSpec, eslintTargets: string[], quiet: boolean, timeoutMs: number): Promise<string[]> {
   const failures: string[] = [];
+  // eslint and most test runners print absolute paths; relative ones cost the model
+  // and the caller a long prefix on every error line.
+  const rel = (out: string) => truncate(out.split(resolve(root) + sep).join(""), MAX_ERROR_CHARS);
   if (pass.verify) {
     for (const cmd of pass.verify) {
       if (!quiet) log(`  running ${cmd.join(" ")}`);
       const r = await runCommand(cmd, root, timeoutMs);
-      if (!r.ok) failures.push(`--- ${cmd.join(" ")} ---\n${truncate(r.output, MAX_ERROR_CHARS)}`);
+      if (!r.ok) failures.push(`--- ${cmd.join(" ")} ---\n${rel(r.output)}`);
     }
     return failures;
   }
   if (!quiet) log("  running tsc --noEmit");
   const tsc = await runCommand(["bunx", "tsc", "--noEmit"], root, timeoutMs);
-  const existing = eslintTargets.filter((p) => existsSync(resolveWithinRoot(root, p)));
-  if (!quiet) log(`  running eslint on ${existing.length} file(s)`);
+  // A TypeScript project without an eslint config gets tsc alone, not a refusal.
+  const existing = hasEslintConfig(root) ? eslintTargets.filter((p) => existsSync(resolveWithinRoot(root, p))) : [];
+  if (!quiet && existing.length > 0) log(`  running eslint on ${existing.length} file(s)`);
   const eslint = existing.length > 0
     ? await runCommand(["bunx", "eslint", "--no-error-on-unmatched-pattern", ...existing], root, timeoutMs)
     : { ok: true, output: "" };
-  if (!tsc.ok) failures.push(`--- tsc --noEmit ---\n${truncate(tsc.output, MAX_ERROR_CHARS)}`);
-  if (!eslint.ok) failures.push(`--- eslint ---\n${truncate(eslint.output, MAX_ERROR_CHARS)}`);
+  if (!tsc.ok) failures.push(`--- tsc --noEmit ---\n${rel(tsc.output)}`);
+  if (!eslint.ok) failures.push(`--- eslint ---\n${rel(eslint.output)}`);
   return failures;
 }
 
-function gateLabel(pass: PassSpec): string {
-  if (!pass.verify) return "tsc+eslint";
+const TSC_ERROR_RE = /^(\S[^(\n]*?)\(\d+,\d+\): (error TS\d+: .*)$/;
+const sansNumbers = (s: string) => s.replace(/\d+/g, "#");
+
+/** tsc's errors in a gate section, each with its indented continuation lines. */
+function tscErrors(body: string): { path: string; key: string; text: string }[] {
+  const out: { path: string; key: string; text: string }[] = [];
+  for (const line of body.split("\n")) {
+    const m = TSC_ERROR_RE.exec(line);
+    if (m) out.push({ path: m[1], key: `${m[1]}: ${m[2]}`, text: line });
+    else if (out.length > 0 && /^\s/.test(line)) out[out.length - 1].text += `\n${line}`;
+  }
+  return out;
+}
+
+/**
+ * The gate sections minus what already failed before the change (`before`, the pre-flight).
+ * A tsc error counts when it is new (compared without line and column, as a multiset) or in
+ * a file in `touched`; any other section counts unless it reads as before, numbers aside.
+ * ponytail: both sides are truncated to MAX_ERROR_CHARS, so in a project with pages of old
+ * errors, fixing early ones can bring later old ones into view as "new".
+ */
+function newGateErrors(before: string[], after: string[], touched: Set<string>): { failures: string[]; leftOut: number; leftOutFiles: string[] } {
+  const known = new Map<string, number>();
+  for (const s of before) for (const e of tscErrors(s)) known.set(e.key, (known.get(e.key) ?? 0) + 1);
+  const failures: string[] = [];
+  const files = new Set<string>();
+  let leftOut = 0;
+  for (const section of after) {
+    const [header, ...rest] = section.split("\n");
+    const errs = tscErrors(rest.join("\n"));
+    if (errs.length === 0) {
+      if (before.some((b) => sansNumbers(b) === sansNumbers(section))) {
+        leftOut++;
+        for (const p of errorLocations(section).keys()) files.add(p);
+      } else {
+        failures.push(section);
+      }
+      continue;
+    }
+    const kept = errs.filter((e) => {
+      const n = known.get(e.key) ?? 0;
+      if (touched.has(e.path) || n === 0) return true;
+      known.set(e.key, n - 1);
+      files.add(e.path);
+      return false;
+    });
+    const old = errs.length - kept.length;
+    leftOut += old;
+    if (kept.length > 0) {
+      failures.push(`${header}\n${kept.map((e) => e.text).join("\n")}` +
+        (old > 0 ? `\n(${old} more error(s) from before your change, in files you did not change, are left out.)` : ""));
+    }
+  }
+  return { failures, leftOut, leftOutFiles: [...files].sort() };
+}
+
+function gateLabel(pass: PassSpec, root: string): string {
+  if (!pass.verify) return hasEslintConfig(root) ? "tsc+eslint" : "tsc";
   return [...new Set(pass.verify.map((c) => c[0].split("/").pop() ?? c[0]))].join("+");
 }
 
@@ -813,8 +969,18 @@ function squash(s: string): string {
   return s.replace(/\s+/g, "").replace(/,(?=[)\]}])/g, "");
 }
 
+/**
+ * An assert's text, squashed like the file and without a trailing comma: squash() drops
+ * the file's comma before a closing bracket, so "paidAt: x ?? null," on an object's last
+ * property could otherwise never match.
+ */
+function squashAssert(s: string): string {
+  const q = squash(s);
+  return q.length > 1 ? q.replace(/,$/, "") : q;
+}
+
 function assertionHits(a: Assertion, body: string): boolean {
-  if (a.kind === "text") return squash(body).includes(squash(a.value));
+  if (a.kind === "text") return squash(body).includes(squashAssert(a.value));
   if (new RegExp(a.value, "m").test(body)) return true;
   try {
     return new RegExp(a.value.replace(/ /g, ""), "m").test(squash(body));
@@ -855,12 +1021,101 @@ async function checkAsserts(root: string, asserts: Assertion[], scope: string[])
     } else if (a.absent) {
       failures.push(`FORBIDDEN: ${hitIn} contains ${a.kind === "text" ? "the text" : "text matching the regex"} ${a.kind === "text" ? `\`${a.value}\`` : `/${a.value}/`}. Remove every occurrence.`);
     } else if (a.kind === "text") {
-      failures.push(`REQUIRED: ${targets.join(" or ")} must contain this text verbatim and does not:\n  ${a.value}`);
+      let near = "";
+      for (const t of targets) {
+        const c = closestLine(await read(t), a.value);
+        if (c) { near = `\n  The closest line is ${t}:${c.n}:\n  ${c.line}`; break; }
+      }
+      failures.push(`REQUIRED: ${targets.join(" or ")} must contain this text verbatim and does not:\n  ${a.value}${near}`);
     } else {
       failures.push(`REQUIRED: ${targets.join(" or ")} must contain text matching the regex /${a.value}/ and does not.`);
     }
   }
   return { total: asserts.length, matched, failures };
+}
+
+/** The line of `body` sharing the most identifiers with `text`, when it shares enough to be a near miss. */
+function closestLine(body: string, text: string): { n: number; line: string } | null {
+  const words = new Set(text.match(/[A-Za-z_$][\w$]+/g) ?? []);
+  let best = { n: 0, line: "", score: 0 };
+  body.split("\n").forEach((line, i) => {
+    const seen = new Set(line.match(/[A-Za-z_$][\w$]+/g) ?? []);
+    let score = 0;
+    for (const w of words) if (seen.has(w)) score++;
+    if (score > best.score) best = { n: i + 1, line, score };
+  });
+  return best.score >= Math.max(2, Math.ceil(words.size / 2)) ? { n: best.n, line: best.line.trim() } : null;
+}
+
+/** path -> line numbers, from tsc `p(l,c)`, eslint's file header + `l:c`, Python's `File "p", line l`, and `p:l[:c]`. */
+function errorLocations(text: string): Map<string, number[]> {
+  const out = new Map<string, number[]>();
+  const add = (p: string, l: number) => {
+    const rel = p.replace(/^\.\/+/, "");
+    const ls = out.get(rel) ?? [];
+    if (!ls.includes(l)) ls.push(l);
+    out.set(rel, ls);
+  };
+  let header: string | null = null;
+  for (const line of text.split("\n")) {
+    let m: RegExpExecArray | null;
+    if ((m = /^(\S[^(\n]*?)\((\d+),\d+\): error/.exec(line))) { add(m[1], Number(m[2])); continue; }
+    if (/^[^\s:]+\.\w+$/.test(line)) { header = line; continue; }
+    if (header && (m = /^\s+(\d+):\d+\s+(error|warning)\b/.exec(line))) { add(header, Number(m[1])); continue; }
+    if (!line.trim()) header = null;
+    if ((m = /File "([^"]+)", line (\d+)/.exec(line))) add(m[1], Number(m[2]));
+    for (const g of line.matchAll(/([\w@.\/-]+\.\w+):(\d+)(?::\d+)?/g)) add(g[1], Number(g[2]));
+  }
+  return out;
+}
+
+/** Project files named by `errorLocations`, as relative paths that exist (no node_modules). */
+function errorFiles(root: string, text: string): string[] {
+  return [...errorLocations(text).keys()].filter((p) => {
+    if (p.includes("node_modules")) return false;
+    try {
+      const abs = resolveWithinRoot(root, p);
+      return existsSync(abs) && statSync(abs).isFile();
+    } catch {
+      return false;
+    }
+  });
+}
+
+/**
+ * The numbered lines around each error, as the files are on disk now. Gate errors point
+ * at the patched file, which in patch mode the model has never seen; this shows it what
+ * its own edit did there. A file outside scope is labelled read-only.
+ */
+async function errorContext(root: string, text: string, scope: string[]): Promise<string> {
+  const locations = errorLocations(text);
+  const inScope = new Set(scope.map((p) => resolveWithinRoot(root, p)));
+  const sections: string[] = [];
+  let shown = 0;
+  for (const p of errorFiles(root, text)) {
+    if (shown >= MAX_ERROR_LOCATIONS) break;
+    const abs = resolveWithinRoot(root, p);
+    const body = (await readFile(abs, "utf8")).split("\n");
+    const lines = locations.get(p)!.filter((l) => l >= 1 && l <= body.length).sort((a, b) => a - b).slice(0, MAX_ERROR_LOCATIONS - shown);
+    if (lines.length === 0) continue;
+    shown += lines.length;
+    const windows: [number, number][] = [];
+    for (const l of lines) {
+      const from = Math.max(1, l - ERROR_CONTEXT_LINES);
+      const to = Math.min(body.length, l + ERROR_CONTEXT_LINES);
+      const last = windows[windows.length - 1];
+      if (last && from <= last[1] + 1) last[1] = Math.max(last[1], to);
+      else windows.push([from, to]);
+    }
+    const shownLines = windows
+      .map(([from, to]) => body.slice(from - 1, to).map((l, i) => `${String(from + i).padStart(6)}| ${l}`).join("\n"))
+      .join("\n   ...\n");
+    const label = inScope.has(abs)
+      ? `${p}, as it is now with your edits`
+      : `${p}: outside your scope, read-only. Your change broke this use; keep the API it relies on`;
+    sections.push(`--- ${label} ---\n${shownLines}`);
+  }
+  return sections.length > 0 ? `\n\nThe lines around each error:\n\n${sections.join("\n\n")}` : "";
 }
 
 // ---------------------------------------------------------------------------
@@ -878,6 +1133,10 @@ const REVIEW_SYSTEM = [
   "not handled, wrong arithmetic or index math, a name or signature that differs from the contract,",
   "or a change the task did not ask for. Ignore style, formatting, naming taste, comments, and",
   "hypothetical improvements. Never rewrite the code. Never reply with anything but OK or the list.",
+  "",
+  "Read each requirement's scope exactly: a rule for one case says nothing about the other cases",
+  "(\"when there are up to three, use X\" leaves more than three as it was). When a requirement can",
+  "be read two ways and the code follows one of them, it is not a defect.",
 ].join("\n");
 
 function numbered(content: string): string {
@@ -1002,6 +1261,12 @@ interface PassResult {
   elapsedMs: number;
   lastErrors: string;
   note: string;
+  /** Resolved edit mode: the spec's "patch", else true when every scope file exists. */
+  patch: boolean;
+  /** Why each attempt was sent back (no-blocks, edit, shrink, scope, gate, assert, gate+assert), for the usage log. */
+  kinds: string[];
+  /** Gate errors from before the pass, outside its scope, still there and not counted. */
+  leftOut: { count: number; files: string[] };
 }
 
 interface RunOptions {
@@ -1012,7 +1277,6 @@ interface RunOptions {
   maxTokens: number;
   ctx: number;
   review: boolean;
-  allowDirtyGate: boolean;
   gateTimeoutMs: number;
   workDir: string;
 }
@@ -1075,7 +1339,10 @@ async function runPass(
   pass: PassSpec,
   opts: RunOptions,
   baselineAll: Map<string, string | null>,
-  skipPreflight: boolean,
+  /** "run": a failing pre-flight refuses the pass. "skip": the previous pass left this gate green.
+   *  "after-pass": an earlier pass of this batch changed the tree, so a failure may be the very
+   *  thing this pass fixes (code first, then its tests); only a gate that cannot run refuses. */
+  preflight: "run" | "skip" | "after-pass",
 ): Promise<PassResult> {
   const { root } = opts;
   const started = Date.now();
@@ -1084,14 +1351,14 @@ async function runPass(
   const eslintTargets = dedupe(pass.eslintScope ?? pass.scope);
   const asserts = (pass.assert ?? []).map((a, i) => normalizeAssert(a, `assert[${i}]`));
   const name = pass.name ?? scope[0];
-  const gate = gateLabel(pass);
+  const gate = gateLabel(pass, root);
   const reviewOn = opts.review && pass.review !== false;
 
   const result: PassResult = {
     name, green: false, attempts: 0, files: [],
     asserts: { total: asserts.length, matched: 0, failures: [] },
     gate, review: reviewOn ? "skipped" : "off", reviewNotes: "",
-    elapsedMs: 0, lastErrors: "", note: "",
+    elapsedMs: 0, lastErrors: "", note: "", patch: pass.patch === true, kinds: [], leftOut: { count: 0, files: [] },
   };
   const finish = (): PassResult => {
     result.elapsedMs = Date.now() - started;
@@ -1138,30 +1405,47 @@ async function runPass(
     if (!baselineAll.has(p)) baselineAll.set(p, body);
   }
 
+  // --- Mode. Unset "patch" means edit blocks when every scope file already exists and
+  //     whole files when one is new. Measured 2026-09-30 on Bonsai 2 27B: patch mode was exact
+  //     on the first attempt at 723, 1495 and 2689 lines and 1.3-1.7x faster than a re-emit,
+  //     and a re-emit of 2689 lines quietly changed untouched code in 2 runs of 2.
+  const newFiles = scope.filter((p) => baseline.get(p) == null);
+  const patch = pass.patch ?? newFiles.length === 0;
+  result.patch = patch;
+  const why = pass.patch !== undefined ? `"patch": ${pass.patch} in the spec`
+    : newFiles.length === 0 ? `all ${scope.length} scope file(s) exist`
+    : `${newFiles.join(", ")} ${newFiles.length === 1 ? "is" : "are"} new`;
+  log(`[${name}] mode: ${patch ? "patch" : "full"} (${why})`);
+
   // --- Gate pre-flight on the UNCHANGED tree.
-  if (skipPreflight) {
+  let known: string[] = [];
+  const gateErrors = async () => {
+    const run = newGateErrors(known, await runGate(root, pass, eslintTargets, false, opts.gateTimeoutMs), new Set(scope));
+    result.leftOut = { count: run.leftOut, files: run.leftOutFiles };
+    return run.failures;
+  };
+  if (preflight === "skip") {
     log(`[${name}] gate pre-flight skipped (previous pass left the tree green)`);
   } else {
     const preFailures = await runGate(root, pass, eslintTargets, true, opts.gateTimeoutMs);
     log(`[${name}] gate pre-flight (${gate}): ${preFailures.length === 0 ? "clean" : "FAILING"}`);
-    if (preFailures.length > 0) {
-      if (!opts.allowDirtyGate) {
-        log(
-          `[${name}] refusing: the gate already fails on the unchanged tree, so every retry would be\n` +
-          `spent on an error the model cannot fix. Fix the gate, or pass --allow-dirty-gate when the\n` +
-          `failure is expected (this pass creates a file the project already imports).\n\n` +
-          truncate(preFailures.join("\n\n"), MAX_ERROR_CHARS),
-        );
-        result.note = "gate already failing before any change";
-        result.lastErrors = truncate(preFailures.join("\n\n"), MAX_ERROR_CHARS);
-        return finish();
-      }
-      log(`  --allow-dirty-gate: continuing anyway`);
+    const unrunnable = preFailures.some((f) => /\n(cannot run "|timed out after \d+s)/.test(f));
+    if (preFailures.length > 0 && preflight === "after-pass" && !unrunnable) {
+      log(`  the gate fails after the earlier pass(es) of this batch; continuing, since this pass may be what fixes it`);
+    } else if (unrunnable) {
+      log(`[${name}] refusing: the gate cannot run on the unchanged tree.\n\n${truncate(preFailures.join("\n\n"), MAX_ERROR_CHARS)}`);
+      result.note = "gate cannot run";
+      result.lastErrors = truncate(preFailures.join("\n\n"), MAX_ERROR_CHARS);
+      return finish();
+    } else if (preFailures.length > 0) {
+      // The baseline, as in agent mode: only new errors, or errors in scope files, count. A
+      // test-first pass and a new file the project already imports need no flag any more.
+      known = preFailures;
+      log(`  the gate already fails; those errors are the baseline (only new ones, or ones in scope files, count)`);
     }
   }
 
   // --- Prompts.
-  const patch = pass.patch === true;
   const formatRules = patch
     ? [
       "These files are large, so never re-emit an existing file whole. Respond ONLY with edit blocks,",
@@ -1220,19 +1504,39 @@ async function runPass(
     if (existing == null) return `--- ${p} does not exist yet (create it) ---`;
     return `--- Current contents of ${p} (${patch ? "change it with EDIT blocks" : "edit this"}) ---\n${existing}`;
   });
+  // After tens of thousands of tokens of files, the task is far behind the point where the
+  // reply starts. Repeat it (or, when long, point back to it) just before that point.
+  const fileChars = [...contextSections, ...scopeSections].reduce((n, x) => n + x.length, 0);
+  const reminder = fileChars < REPEAT_TASK_AFTER_CHARS ? ""
+    : pass.task.length <= REPEAT_TASK_MAX_CHARS ? `Now make the change. The task again:\n${pass.task}`
+    : "Now make the change: every numbered part of the Task at the top, nothing more.";
   const userPrompt = [
     `Task:\n${pass.task}`,
     checks.length > 0 ? `Contract checks (run automatically on your output):\n${checks.map((c) => `- ${c}`).join("\n")}` : "",
     ...contextSections,
     ...scopeSections,
+    reminder,
   ].filter(Boolean).join("\n\n");
 
+  // --- Budget. A full-file reply re-emits every file it changes, so a budget sized for
+  //     the change alone truncates and each bump re-pays the prompt. Size it up front
+  //     from the existing scope files; a configured maxTokens is a floor, never lowered.
+  const configured = pass.maxTokens ?? opts.maxTokens;
+  let maxTokens = configured;
+  if (!patch) {
+    const existingChars = [...baseline.values()].reduce((n, body) => n + (body?.length ?? 0), 0);
+    const needed = Math.ceil(existingChars / REEMIT_CHARS_PER_TOKEN * REEMIT_MARGIN) + REEMIT_EXTRA_TOKENS;
+    maxTokens = Math.max(configured, Math.min(needed, MAX_TOKEN_CEILING));
+    if (maxTokens > configured) {
+      log(`  budget auto-sized ${configured} -> ${maxTokens} tok to re-emit ${existingChars} chars of existing scope${needed > MAX_TOKEN_CEILING ? ` (capped at ${MAX_TOKEN_CEILING})` : ""}`);
+    }
+  }
+
   // --- Prompt-size pre-flight. Prefill is paid before the first output token.
-  let maxTokens = pass.maxTokens ?? opts.maxTokens;
   const promptTokens = estimateTokens(systemPrompt + userPrompt);
   log(`  prompt ~${promptTokens} tok (~${Math.round(promptTokens / PREFILL_TOK_PER_SEC)}s prefill), budget ${maxTokens} tok`);
   if (promptTokens + maxTokens > opts.ctx) {
-    log(`[${name}] refusing: prompt ~${promptTokens} tok + budget ${maxTokens} tok exceeds the ${opts.ctx} tok context ceiling. Trim "context" or lower the budget.`);
+    log(`[${name}] refusing: prompt ~${promptTokens} tok + budget ${maxTokens} tok exceeds the ${opts.ctx} tok context ceiling. Trim "context"${patch ? "" : ", split the scope across passes, or use patch mode"}.`);
     result.note = "prompt exceeds context ceiling";
     return finish();
   }
@@ -1244,6 +1548,9 @@ async function runPass(
   const totalAttempts = 1 + opts.maxRetries;
   const touched = new Set<string>();
   let budgetBumps = 0;
+  let lastSignature = "";
+  let sameErrors = 0;   // attempts in a row with the same errors
+  let outsideOnly = 0;  // attempts in a row whose gate errors were all outside scope
   const reemit = patch
     ? `Re-emit the COMPLETE set of EDIT blocks: every change the task needs, not only the fixes. They are applied to the ORIGINAL file shown in the first message, not to your earlier attempt. Only touch: ${scope.join(", ")}.`
     : `Re-emit the COMPLETE corrected contents of every file that needs to change, using the same <<<FILE path>>> / <<<END>>> format. Only touch: ${scope.join(", ")}.`;
@@ -1263,16 +1570,15 @@ async function runPass(
     log(`[${name}] attempt ${attempt}/${totalAttempts}: requesting ${opts.model} (budget ${maxTokens})`);
     let response: ChatResult;
     try {
-      response = await chat(messages, opts.model, maxTokens, GEN_TEMPERATURE, opts.url);
+      response = await chat(messages, opts.model, maxTokens, attempt === 1 ? GEN_TEMPERATURE : RETRY_TEMPERATURE, opts.url);
     } catch (e) {
       log(`  model server request failed: ${(e as Error).message}`);
       result.note = "model server request failed";
       result.lastErrors = (e as Error).message;
       break;
     }
-    const genTokens = estimateTokens(response.content);
-    const tps = response.elapsedMs > 0 ? Math.round((genTokens / response.elapsedMs) * 1000) : 0;
-    log(`  ${Math.round(response.elapsedMs / 1000)}s, ~${genTokens} tok out (~${tps} tok/s), finish=${response.finishReason ?? "?"}`);
+    // No tok/s here: the wall time includes prefill and thinking, so a rate would mislead.
+    log(`  ${Math.round(response.elapsedMs / 1000)}s, ${response.content.length} chars out, finish=${response.finishReason ?? "?"}`);
 
     if (response.finishReason === "length") {
       // A truncated reply is not kept in the transcript: it would inflate the
@@ -1295,6 +1601,7 @@ async function runPass(
     messages.push({ role: "assistant", content: response.content });
     const extracted = extract(response.content);
     if (extracted.files.length === 0 && extracted.errors.length === 0 && extracted.rejected.length === 0) {
+      result.kinds.push("no-blocks");
       const excerpt = response.content.trim().replace(/\s+/g, " ").slice(0, 400);
       log(`  no ${patch ? "<<<EDIT ...>>>" : "<<<FILE ...>>>"} blocks in the response (${response.content.length} chars); it began: ${excerpt || "(empty)"}`);
       messages.push({
@@ -1309,6 +1616,7 @@ async function runPass(
       continue;
     }
     if (extracted.errors.length > 0) {
+      result.kinds.push("edit");
       result.lastErrors = `--- edits not applied ---\n${extracted.errors.join("\n")}`;
       log(`  ${extracted.errors.length} edit error(s); nothing was written`);
       messages.push({ role: "user", content: `None of your edits were applied, because:\n\n${extracted.errors.join("\n\n")}\n\nFix these. ${reemit}` });
@@ -1324,6 +1632,7 @@ async function runPass(
     }
     if (applied.rejected.length > 0) log(`  ignored out-of-scope files: ${applied.rejected.join(", ")}`);
     if (applied.shrunk.length > 0) {
+      result.kinds.push("shrink");
       log(`  rejected as truncated re-emit: ${applied.shrunk.join("; ")}`);
       messages.push({
         role: "user",
@@ -1336,6 +1645,7 @@ async function runPass(
       continue;
     }
     if (applied.accepted.length === 0) {
+      result.kinds.push("scope");
       messages.push({
         role: "user",
         content: `None of the files you returned (${applied.rejected.join(", ")}) are in the allowed scope: ${scope.join(", ")}. ${reemit}`,
@@ -1345,7 +1655,8 @@ async function runPass(
     for (const p of applied.accepted) touched.add(p);
     log(`  wrote: ${applied.accepted.join(", ")}`);
 
-    const failures = await runGate(root, pass, eslintTargets, false, opts.gateTimeoutMs);
+    await autoFix(root, pass, scope, eslintTargets, opts.gateTimeoutMs);
+    const failures = await gateErrors();
     const outcome = await checkAsserts(root, asserts, scope);
     result.asserts = outcome;
     if (outcome.total > 0) {
@@ -1360,11 +1671,34 @@ async function runPass(
     // Name the failing command and its first lines here too: a log that says only
     // "failed verification" cannot tell a gate error from a contract miss.
     log(`  attempt ${attempt} failed verification:\n${truncate(failures.join("\n"), 1200)}`);
+
+    const assertMissed = failures.some((f) => f.startsWith("--- contract checks ---"));
+    result.kinds.push(failures.length > (assertMissed ? 1 : 0) ? (assertMissed ? "gate+assert" : "gate") : "assert");
+    // Retries that cannot help end the pass early, with a cause the caller can act on.
+    const signature = result.lastErrors.replace(/\(\d+,\d+\)|:\d+(?::\d+)?|\s+/g, "");
+    sameErrors = signature === lastSignature ? sameErrors + 1 : 1;
+    lastSignature = signature;
+    const gateText = failures.filter((f) => !f.startsWith("--- contract checks ---")).join("\n");
+    const gateFiles = errorFiles(root, gateText);
+    const scopeAbs = new Set(scope.map((p) => resolveWithinRoot(root, p)));
+    const outside = gateFiles.filter((p) => !scopeAbs.has(resolveWithinRoot(root, p)));
+    outsideOnly = gateFiles.length > 0 && outside.length === gateFiles.length ? outsideOnly + 1 : 0;
+    if (outsideOnly >= 2 && attempt < totalAttempts) {
+      result.note = `errors only outside scope: ${outside.join(", ")}`;
+      log(`[${name}] stopping: two attempts in a row broke only files outside scope (${outside.join(", ")})`);
+      break;
+    }
+    if (sameErrors >= SAME_ERRORS_STOP && attempt < totalAttempts) {
+      result.note = `same errors ${SAME_ERRORS_STOP} attempts in a row`;
+      log(`[${name}] stopping: the same errors ${SAME_ERRORS_STOP} attempts in a row`);
+      break;
+    }
     if (attempt < totalAttempts) {
       const scopeNote = applied.rejected.length > 0
         ? `\n\nNote: these returned paths were ignored as out of scope: ${applied.rejected.join(", ")}. Only touch: ${scope.join(", ")}.`
         : "";
-      messages.push({ role: "user", content: `Verification failed:\n\n${result.lastErrors}${scopeNote}\n\nFix these errors. ${reemit}` });
+      const around = await errorContext(root, gateText, scope);
+      messages.push({ role: "user", content: `Verification failed:\n\n${result.lastErrors}${around}${scopeNote}\n\nFix these errors. ${reemit}` });
     }
   }
 
@@ -1409,7 +1743,8 @@ async function runPass(
             const applied = await applyResponse(extracted.files, scope, baseline, pass.allowShrink === true, root);
             if (!applied.boundary && applied.shrunk.length === 0 && applied.accepted.length > 0) {
               for (const p of applied.accepted) touched.add(p);
-              const failures = await runGate(root, pass, eslintTargets, false, opts.gateTimeoutMs);
+              await autoFix(root, pass, scope, eslintTargets, opts.gateTimeoutMs);
+              const failures = await gateErrors();
               const outcome = await checkAsserts(root, asserts, scope);
               if (failures.length === 0 && outcome.failures.length === 0) {
                 result.asserts = outcome;
@@ -1458,6 +1793,7 @@ interface AskSpec {
   model?: string;
   readBudget?: number;
   maxTurns?: number;
+  maxSeconds?: number;
   maxReadChars?: number;
   maxFileBytes?: number;
   maxTokens?: number;
@@ -1493,12 +1829,17 @@ const ASK_TOOLS: ToolDef[] = [
     function: {
       name: "read_file",
       description:
-        "Read a text file inside the project. Binary files and files over the byte cap are refused; " +
-        "long files are truncated to head and tail. Read each file once: its content stays in the " +
-        "conversation, and reading it again returns only a short note.",
+        "Read a text file inside the project; each line comes back as its line number, a tab, and the text. " +
+        "Binary files and files over the byte cap are refused. A long file comes back as head and tail with " +
+        "the middle omitted; read omitted lines with start_line and end_line. Read each part once: it stays " +
+        "in the conversation, and reading it again returns only a short note.",
       parameters: {
         type: "object",
-        properties: { path: { type: "string", description: "Path relative to the project root." } },
+        properties: {
+          path: { type: "string", description: "Path relative to the project root." },
+          start_line: { type: "integer", description: "Optional first line to read, 1-based." },
+          end_line: { type: "integer", description: "Optional last line to read, inclusive." },
+        },
         required: ["path"],
       },
     },
@@ -1534,7 +1875,42 @@ const ASK_TOOLS: ToolDef[] = [
       },
     },
   },
+  {
+    type: "function",
+    function: {
+      name: "outline",
+      description:
+        "List what a source file declares (functions, classes, types, top-level constants, SQL functions and tables), " +
+        "one per line as line number, a tab, and the declaration. Free. Use it to see what a big file holds before " +
+        "reading ranges of it, and for any question that lists a file's functions.",
+      parameters: {
+        type: "object",
+        properties: { path: { type: "string", description: "File relative to the project root." } },
+        required: ["path"],
+      },
+    },
+  },
 ];
+
+// Declarations, by language. A regex outline misses some and that is fine: it is a map, not a parser.
+const OUTLINE_RES = [
+  /^\s*(export\s+)?(default\s+)?(async\s+)?function\*?\s+[\w$]+/,
+  /^\s*(export\s+)?(default\s+)?(abstract\s+)?class\s+[\w$]+/,
+  /^\s*(export\s+)?(declare\s+)?(interface|type|enum|namespace)\s+[\w$]+/,
+  /^\s*(export\s+)?(const|let|var)\s+[\w$]+\s*(:[^=]+)?=\s*(async\s+)?(\([^)]*\)|[\w$]+)\s*(:[^=]+)?=>/,
+  /^\s*(export\s+)?const\s+[\w$]+\s*=\s*(use[A-Z]\w*|React\.memo|memo|forwardRef|create\w*)\s*[(<]/,
+  /^(export\s+)?(const|let)\s+[\w$]+/,
+  /^\s*(async\s+)?def\s+\w+/,
+  /^\s*class\s+\w+/,
+  /^func\s/,
+  /^type\s+\w+\s/,
+  /^\s*(pub(\([^)]*\))?\s+)?(async\s+)?(fn|struct|enum|trait|impl)\b/,
+  /^\s*create\s+(or\s+replace\s+)?(function|procedure|table|view|trigger|policy|type)\b/i,
+];
+const MAX_OUTLINE_ENTRIES = 400;
+const MAX_LAYOUT_DIRS = 30;
+const MAX_LAYOUT_SUBDIRS = 12;
+const MAX_LAYOUT_ROOT_FILES = 30;
 
 interface AskState {
   root: string;
@@ -1570,7 +1946,46 @@ function fitResult(text: string, room: number, what: string): string {
   return `${cut.slice(0, cut.lastIndexOf("\n") + 1)}[${what} cut to fit the context that is left; narrow the pattern or path]`;
 }
 
-async function toolReadFile(state: AskState, args: { path?: unknown }, room: number): Promise<string> {
+/** A 1-based line number from a tool argument, or null when it is missing or not a number. */
+function lineArg(v: unknown): number | null {
+  const n = typeof v === "number" ? v : typeof v === "string" && v.trim() ? Number(v) : NaN;
+  return Number.isFinite(n) ? Math.max(1, Math.floor(n)) : null;
+}
+
+/**
+ * Numbers lines first..last of `lines` (1-based, inclusive) as "n<TAB>text". Whole lines
+ * only: a ranged read that outgrows `max` stops early and says where to go on; a whole
+ * file keeps its head (60%) and tail (40%) and names the omitted range. The model cites
+ * path:line, so it must see the numbers rather than count lines itself.
+ */
+function numberLines(lines: string[], first: number, last: number, max: number, ranged: boolean): string {
+  const fmt = (i: number) => `${i}\t${lines[i - 1]}`;
+  const take = (from: number, to: number, step: 1 | -1, cap: number): string[] => {
+    const out: string[] = [];
+    let used = 0;
+    for (let i = from; step > 0 ? i <= to : i >= to; i += step) {
+      const l = fmt(i);
+      if (used + l.length + 1 > cap && out.length > 0) break;
+      out.push(l);
+      used += l.length + 1;
+    }
+    return step > 0 ? out : out.reverse();
+  };
+  const total = last - first + 1;
+  const all = take(first, last, 1, max);
+  if (all.length === total) return all.join("\n");
+  if (ranged) {
+    const stop = first + all.length - 1;
+    return `${all.join("\n")}\n...[stopped at line ${stop} to fit ${max} chars; read on with start_line ${stop + 1}]`;
+  }
+  const head = take(first, last, 1, Math.floor(max * 0.6));
+  const tail = take(last, first + head.length, -1, max - Math.floor(max * 0.6));
+  const from = first + head.length;
+  const to = last - tail.length;
+  return `${head.join("\n")}\n...[lines ${from}-${to} of ${lines.length} omitted; read them with start_line ${from} and end_line ${to}, a part at a time, or grep]...\n${tail.join("\n")}`;
+}
+
+async function toolReadFile(state: AskState, args: { path?: unknown; start_line?: unknown; end_line?: unknown }, room: number): Promise<string> {
   const p = safePath(state.root, String(args.path ?? ""));
   if (typeof p === "string") return p;
   if (!existsSync(p.abs)) return `Error: "${p.rel}" does not exist.`;
@@ -1585,22 +2000,39 @@ async function toolReadFile(state: AskState, args: { path?: unknown }, room: num
     state.budgetExhausted = true;
     return `Error: read budget exhausted (${state.readBudget} files). Use grep, or answer with what you have.`;
   }
-  let content = await readFile(p.abs, "utf8");
-  if (content.length > state.maxReadChars) {
-    const head = Math.floor(state.maxReadChars * 0.6);
-    const tail = state.maxReadChars - head;
-    const headText = content.slice(0, head);
-    const tailText = content.slice(-tail);
-    const totalLines = content.split("\n").length;
-    const firstDropped = headText.split("\n").length;
-    const lastDropped = totalLines - tailText.split("\n").length + 1;
-    content = `${headText}\n\n...[truncated: ${content.length} chars, ${totalLines} lines; lines ${firstDropped}-${lastDropped} omitted — grep this file for anything in that range]...\n\n${tailText}`;
-  }
+  const text = await readFile(p.abs, "utf8");
+  const lines = text.split("\n");
+  if (lines.length > 1 && lines[lines.length - 1] === "") lines.pop();
+  const startArg = lineArg(args.start_line);
+  const endArg = lineArg(args.end_line);
+  const ranged = startArg !== null || endArg !== null;
+  const first = startArg ?? 1;
+  const last = Math.min(endArg ?? lines.length, lines.length);
+  if (first > lines.length) return `Error: "${p.rel}" has only ${lines.length} lines.`;
+  if (last < first) return `Error: end_line ${endArg} is before start_line ${first}.`;
+  const content = numberLines(lines, first, last, state.maxReadChars, ranged);
   if (content.length > room) {
-    return `Error: "${p.rel}" is ${content.length} chars, but only about ${room} chars of context are left. Grep it instead, or answer with what you have.`;
+    return `Error: "${p.rel}" is ${content.length} chars, but only about ${room} chars of context are left. Read a smaller range with start_line and end_line, grep it, or answer with what you have.`;
   }
   state.reads++;
   return content;
+}
+
+async function toolOutline(state: AskState, args: { path?: unknown }, room: number): Promise<string> {
+  const p = safePath(state.root, String(args.path ?? ""));
+  if (typeof p === "string") return p;
+  if (!existsSync(p.abs) || !statSync(p.abs).isFile()) return `Error: "${p.rel}" is not a file. outline takes one file; list_dir shows a directory.`;
+  const binary = await looksBinary(p.abs);
+  if (binary) return `Error: refusing to outline "${p.rel}": ${binary}.`;
+  if (statSync(p.abs).size > state.maxFileBytes) return `Error: "${p.rel}" is over ${state.maxFileBytes} bytes.`;
+  const found: string[] = [];
+  (await readFile(p.abs, "utf8")).split("\n").forEach((line, i) => {
+    if (OUTLINE_RES.some((re) => re.test(line))) found.push(`${i + 1}\t${line.trim().slice(0, 160)}`);
+  });
+  if (found.length === 0) return `(no declarations found in ${p.rel}; grep or read_file it instead)`;
+  const shown = found.slice(0, MAX_OUTLINE_ENTRIES);
+  if (found.length > MAX_OUTLINE_ENTRIES) shown.push(`(+${found.length - MAX_OUTLINE_ENTRIES} more; grep for the rest)`);
+  return fitResult(shown.join("\n"), room, "outline");
 }
 
 function toolListDir(state: AskState, args: { path?: unknown }, room: number): string {
@@ -1701,6 +2133,7 @@ async function executeTool(state: AskState, name: string, args: Record<string, u
     case "read_file": return toolReadFile(state, args, room);
     case "list_dir": return toolListDir(state, args, room);
     case "grep": return toolGrep(state, args, room);
+    case "outline": return toolOutline(state, args, room);
     default: return `Error: unknown tool "${name}".`;
   }
 }
@@ -1723,6 +2156,7 @@ interface AskOptions {
   ctx: number;
   readBudget: number;
   maxTurns: number;
+  maxSeconds: number;
   maxReadChars: number;
   maxFileBytes: number;
   toolTurnTokens: number;
@@ -1744,33 +2178,80 @@ interface AskResult {
   repeats: number;
   /** Tool use ended early because STALL_TURNS turns in a row only repeated earlier calls. */
   stalled: boolean;
+  /** The first answer had a NOT FOUND line with budget left, so the model was sent back to look once more. */
+  continued: boolean;
   /** Why the answer turn had no tools, when the model did not choose to answer: out of turns, or out of context. */
-  forced: "turns" | "context" | null;
+  forced: "turns" | "context" | "time" | null;
   /** Size of the transcript when the run ended, for the usage log. */
   contextTokens: number;
 }
 
+/** The parts the model's NOT FOUND line names, or null when it has none ("NOT FOUND: none" is none). */
+function notFoundParts(answer: string): string | null {
+  const missing = /^\s*\**NOT FOUND:?\**:?\s*(.+)$/im.exec(answer)?.[1]?.trim();
+  return missing && !/^(none|nothing|n\/a)\b/i.test(missing) ? missing : null;
+}
+
 function askSystemPrompt(opts: AskOptions): string {
+  const layout = projectLayout(opts.root);
   return [
     `You are a senior engineer answering a question about the project at ${opts.root}.`,
-    `Tools: read_file, list_dir, grep. Budget: ${opts.readBudget} file reads and ${opts.maxTurns} turns. list_dir and grep cost no reads, but every turn counts.`,
+    `Tools: read_file, list_dir, grep, outline. Budget: ${opts.readBudget} file reads and ${opts.maxTurns} turns. list_dir, grep and outline cost no reads, but every turn counts.`,
+    ...(layout ? ["", "Project layout (directory, file count, biggest subdirectories):", layout] : []),
     "",
     "Rules:",
     "- Look before you answer. Never guess at code you have not seen.",
-    "- grep first when you look for a symbol, string or pattern. Use a specific pattern and a path; a common word only returns counts. Read only the files that matter.",
-    `- Batch independent tool calls into one turn, at most ${MAX_TOOL_CALLS_PER_TURN} calls per turn.`,
+    "- grep first when you look for a symbol, string or pattern. Use a specific pattern and a path; a common word only returns counts. Search every directory that may hold the answer (database code, server functions and scripts too, not only the app source).",
+    "- outline a big file to see what it declares and where. When the outline answers the question (a list of its functions, where something is declared), answer from it; do not read the file to confirm. Otherwise read only the ranges you need: a file under about 800 lines whole, a longer one in ranges of up to about 400 lines. Cite the line numbers read_file, grep and outline show.",
+    `- Batch independent tool calls into one turn, at most ${MAX_TOOL_CALLS_PER_TURN} calls per turn: when you know you need several files or several parts of one file, ask for them all at once.`,
     "- Never repeat a call. Do not re-list a directory or re-read a file you already saw.",
     "- Around 60% of the read budget or of the turns, stop gathering and write the answer.",
     "- When you have nothing new to look up, answer. Do not search again for what you already found.",
     "- Cite path:line for every concrete claim.",
     "- When you can answer, reply in plain text with no tool call. Lead with the answer, cover every part of the question, then stop: no preamble, no restating the question, no closing summary. Do not apologise.",
+    "- Keep the answer as short as a complete one allows: an inventory is a bare list, one item per line; anything else stays under about 200 words unless the question sets a length.",
+    "- If part of the question is not answered by what you found, end with one line: NOT FOUND: <those parts>. Leave the line out when everything is answered.",
   ].join("\n");
+}
+
+/**
+ * Top-level directories with their file counts and biggest subdirectories, and the root
+ * files: one look that saves a list_dir turn and points at directories outside src.
+ */
+function projectLayout(root: string): string {
+  let files: string[];
+  try {
+    files = projectFiles(root);
+  } catch {
+    return "";
+  }
+  const dirs = new Map<string, { count: number; subs: Map<string, number> }>();
+  const rootFiles: string[] = [];
+  for (const f of files) {
+    const parts = f.split("/");
+    if (parts.length === 1) { rootFiles.push(f); continue; }
+    const d = dirs.get(parts[0]) ?? { count: 0, subs: new Map<string, number>() };
+    d.count++;
+    if (parts.length > 2) d.subs.set(parts[1], (d.subs.get(parts[1]) ?? 0) + 1);
+    dirs.set(parts[0], d);
+  }
+  const lines = [...dirs.entries()].sort((a, b) => b[1].count - a[1].count).slice(0, MAX_LAYOUT_DIRS).map(([name, d]) => {
+    const subs = [...d.subs.entries()].sort((a, b) => b[1] - a[1]);
+    const shown = subs.slice(0, MAX_LAYOUT_SUBDIRS).map(([s, n]) => `${s}/ ${n}`);
+    if (subs.length > MAX_LAYOUT_SUBDIRS) shown.push(`+${subs.length - MAX_LAYOUT_SUBDIRS} more`);
+    return `${name}/ ${d.count}${shown.length > 0 ? `: ${shown.join(", ")}` : ""}`;
+  });
+  if (dirs.size > MAX_LAYOUT_DIRS) lines.push(`(+${dirs.size - MAX_LAYOUT_DIRS} more directories)`);
+  if (rootFiles.length > 0) {
+    lines.push(`root files: ${rootFiles.slice(0, MAX_LAYOUT_ROOT_FILES).join(", ")}${rootFiles.length > MAX_LAYOUT_ROOT_FILES ? `, +${rootFiles.length - MAX_LAYOUT_ROOT_FILES} more` : ""}`);
+  }
+  return lines.join("\n");
 }
 
 function validateAsk(spec: AskSpec): void {
   rejectUnknownKeys(spec, ASK_KEYS, "ask spec");
   if (typeof spec.ask !== "string" || !spec.ask.trim()) die(`"ask" must be a non-empty string`, 4);
-  for (const k of ["readBudget", "maxTurns", "maxReadChars", "maxFileBytes", "maxTokens", "toolTurnTokens"] as const) {
+  for (const k of ["readBudget", "maxTurns", "maxSeconds", "maxReadChars", "maxFileBytes", "maxTokens", "toolTurnTokens"] as const) {
     const v = spec[k];
     if (v !== undefined && (typeof v !== "number" || !Number.isFinite(v) || v <= 0)) die(`"${k}" must be a positive number`, 4);
   }
@@ -1786,7 +2267,7 @@ async function runAsk(question: string, opts: AskOptions): Promise<AskResult> {
   };
   const result: AskResult = {
     answer: null, turns: 0, state, truncated: false, note: "", elapsedMs: 0, discarded: 0, toolsEnded: false, repeats: 0,
-    stalled: false, forced: null, contextTokens: 0,
+    stalled: false, continued: false, forced: null, contextTokens: 0,
   };
   const messages: ChatMessage[] = [
     { role: "system", content: askSystemPrompt(opts) },
@@ -1800,7 +2281,7 @@ async function runAsk(question: string, opts: AskOptions): Promise<AskResult> {
   let nudged = false;
 
   const request = async (budget: number, tools: ToolDef[] | undefined): Promise<ChatResult> => {
-    const r = await chat(messages, opts.model, budget, ASK_TEMPERATURE, opts.url, tools, sampling);
+    const r = await chat(messages, opts.model, budget, ASK_TEMPERATURE, opts.url, tools, sampling, false);
     log(`  ${Math.round(r.elapsedMs / 1000)}s, ${r.toolCalls.length} tool call(s), ${r.content.length} chars, finish=${r.finishReason ?? "?"}`);
     return r;
   };
@@ -1808,17 +2289,23 @@ async function runAsk(question: string, opts: AskOptions): Promise<AskResult> {
   for (let turn = 1; turn <= opts.maxTurns; turn++) {
     result.turns = turn;
     const last = turn === opts.maxTurns;
+    const late = Date.now() - started > opts.maxSeconds * 1000;
     const nearCeiling = transcriptTokens(messages) + opts.maxTokens > opts.ctx * 0.9;
-    let tools: ToolDef[] | undefined = ASK_TOOLS.filter((t) => !(state.budgetExhausted && t.function.name === "read_file"));
+    // The tools stay in every request, the answer turn too: the chat template renders them at
+    // the top of the prompt, so dropping them re-reads the whole transcript (measured
+    // 2026-10-05: an answer took 83-149 s at 49-66k tokens without tools, 7 s with them).
+    const tools: ToolDef[] = ASK_TOOLS.filter((t) => !(state.budgetExhausted && t.function.name === "read_file"));
+    let answerOnly = false;
     let forced: AskResult["forced"] = null;
-    if (last || nearCeiling || result.toolsEnded || result.stalled) {
-      tools = undefined;
+    if (last || late || nearCeiling || result.toolsEnded || result.stalled) {
+      answerOnly = true;
       const why = result.stalled ? `Your last ${STALL_TURNS} turns only repeated calls you had already made, so there is nothing new to find.`
         : result.toolsEnded ? "Your tool calls kept failing, so tool use has ended."
         : last ? "This is your last turn."
+        : late ? "Time is up."
         : "The conversation is near the context limit.";
-      if (!result.stalled && !result.toolsEnded) forced = last ? "turns" : "context";
-      messages.push({ role: "user", content: `${why} Answer now with what you have. Do not call tools.` });
+      if (!result.stalled && !result.toolsEnded) forced = last ? "turns" : late ? "time" : "context";
+      messages.push({ role: "user", content: `${why} Answer now with what you have. Do not call tools. End with a NOT FOUND: line naming any part you did not get to.` });
     } else if (turn === nudgeTurn && !nudged) {
       nudged = true;
       messages.push({
@@ -1833,8 +2320,8 @@ async function runAsk(question: string, opts: AskOptions): Promise<AskResult> {
       log(`[ask] not sending: ${result.note}`);
       break;
     }
-    const budget = tools ? Math.min(opts.toolTurnTokens, opts.maxTokens) : opts.maxTokens;
-    log(`[ask] turn ${turn}/${opts.maxTurns}${retrying ? " (retry)" : ""}: prompt ~${promptTokens} tok, reads ${state.reads}/${opts.readBudget}, budget ${budget}${tools ? "" : " (answer only)"}`);
+    const budget = answerOnly ? opts.maxTokens : Math.min(opts.toolTurnTokens, opts.maxTokens);
+    log(`[ask] turn ${turn}/${opts.maxTurns}${retrying ? " (retry)" : ""}: prompt ~${promptTokens} tok, reads ${state.reads}/${opts.readBudget}, budget ${budget}${answerOnly ? " (answer only)" : ""}`);
 
     let r: ChatResult;
     let used = budget;
@@ -1842,7 +2329,7 @@ async function runAsk(question: string, opts: AskOptions): Promise<AskResult> {
       r = await request(budget, tools);
       // A tool turn's small budget stops a runaway loop in seconds. A plain answer
       // that outgrows it is not a loop: ask again with the full answer budget.
-      if (tools && r.finishReason === "length" && r.toolCalls.length === 0 && r.content.trim() && !r.content.includes("<tool_call>")) {
+      if (!answerOnly && r.finishReason === "length" && r.toolCalls.length === 0 && r.content.trim() && !r.content.includes("<tool_call>")) {
         used = opts.maxTokens;
         log(`  the answer outgrew the ${budget} tok tool-turn budget; asking again with ${used}`);
         r = await request(used, tools);
@@ -1854,7 +2341,7 @@ async function runAsk(question: string, opts: AskOptions): Promise<AskResult> {
 
     // Never keep a broken turn: a half-written call in the transcript is what made
     // the next prompt millions of tokens long and the server fail.
-    const broken = tools ? brokenTurn(r, used) : null;
+    const broken = answerOnly ? null : brokenTurn(r, used);
     if (broken) {
       result.discarded++;
       if (!retrying) {
@@ -1874,7 +2361,7 @@ async function runAsk(question: string, opts: AskOptions): Promise<AskResult> {
     }
     retrying = false;
 
-    if (tools && r.toolCalls.length > 0) {
+    if (!answerOnly && r.toolCalls.length > 0) {
       const calls: { call: ToolCall; key: string; args: Record<string, unknown> }[] = [];
       const keys = new Set<string>();
       for (const call of r.toolCalls) {
@@ -1913,6 +2400,39 @@ async function runAsk(question: string, opts: AskOptions): Promise<AskResult> {
       }
       continue;
     }
+    if (answerOnly && !r.content.trim() && r.toolCalls.length > 0) {
+      // Rare: it called a tool anyway. Ask once more with none offered (slow: a full re-read).
+      log(`  it called tools on the answer turn; asking again with no tools offered`);
+      try {
+        r = await request(opts.maxTokens, undefined);
+      } catch (e) {
+        result.note = `model server request failed: ${(e as Error).message}`;
+        break;
+      }
+    }
+    const missing = notFoundParts(r.content);
+    if (
+      missing && !result.continued && !forced && !result.toolsEnded &&
+      turn <= opts.maxTurns * CONTINUE_IF_USED_UNDER &&
+      Date.now() - started <= opts.maxSeconds * 1000 * CONTINUE_IF_USED_UNDER &&
+      state.reads < opts.readBudget &&
+      transcriptTokens(messages) + opts.maxTokens <= opts.ctx * 0.9
+    ) {
+      // Once per ask. Tools were never taken away (the list stays in every request, see above),
+      // so only what blocks them is reset: the stall and its idle-turn count.
+      const turnsLeft = opts.maxTurns - turn;
+      const readsLeft = opts.readBudget - state.reads;
+      log(`  the answer has a NOT FOUND line (${missing}) with ${turnsLeft} turn(s) and ${readsLeft} read(s) left; sending the model back once`);
+      result.continued = true;
+      result.stalled = false;
+      idleTurns = 0;
+      messages.push({ role: "assistant", content: r.content.trim() });
+      messages.push({
+        role: "user",
+        content: `You still have ${turnsLeft} turns and ${readsLeft} file reads. Before you answer, look up what your NOT FOUND line names: ${missing}. grep for each name if you do not know the file, then read the code. Then answer the whole question again, complete, and end with a NOT FOUND: line only for what is still missing.`,
+      });
+      continue;
+    }
     if (r.content.trim()) {
       result.answer = r.content.trim();
       result.truncated = r.finishReason === "length";
@@ -1929,33 +2449,741 @@ async function runAsk(question: string, opts: AskOptions): Promise<AskResult> {
 }
 
 // ---------------------------------------------------------------------------
+// Agent mode: headless Claude Code driven by the local model. The caller writes a
+// short task, with no scope: the agent finds the files itself. The script then holds
+// it to the write-mode bar: formatting, gate, asserts, the hard boundary, a self-review,
+// and failures sent back into the same session. Measured 2026-10-01 on a 2-file
+// edit in a real app: green in round 1, 31 turns, 413 s, about 2.7x the time of write mode.
+// ---------------------------------------------------------------------------
+
+interface AgentSpec {
+  agent: string;
+  root?: string;
+  model?: string;
+  assert?: AssertSpec[];
+  verify?: string[][];
+  fix?: string[][];
+  maxTurns?: number;
+  maxSeconds?: number;
+  review?: boolean;
+}
+
+const AGENT_KEYS = ["agent", "root", "model", "assert", "verify", "fix", "maxTurns", "maxSeconds", "review"];
+const DEFAULT_AGENT_TURNS = 60;
+const DEFAULT_AGENT_RETRIES = 2;
+// The whole run, all rounds and the review fix. Seen 2026-10-05 on a real app: green in 237 s,
+// then a review-fix round ran on for 25+ min until the caller stopped it. Thinking-off E1 runs
+// took 205-473 s. 480 s plus a last gate fits one foreground Bash call (10 min).
+const DEFAULT_AGENT_SECONDS = 480;
+const MIN_AGENT_ROUND_MS = 60_000; // less time left than this: no new round, no review
+const SNAPSHOT_MAX_BYTES = 1_000_000;
+const AGENT_REPLY_CHARS = 600;
+const LINTABLE_RE = /\.(c|m)?[jt]sx?$/;
+const TEST_FILE_RE = /(\.(test|spec)\.[^/]+|_test\.\w+|(^|\/)test_[^/]+\.py)$/;
+const ASSERT_LINE_RE = /\b(expect|assert\w*)\s*\(|^\s*assert\b/;
+const REMOVED_ASSERTS_MAX = 12;
+const KNOWN_ERRORS_CHARS = 4000; // the gate errors from before the run, shown to the agent with the task
+
+/**
+ * Assert statements in existing test files whose checked values are gone after the change.
+ * Seen on E1 (2026-10-05): the agent changed behaviour the task left alone, rewrote the old
+ * assert to match, the gate passed and the review said OK. Shown with the old asserts in the
+ * review prompt, the review still said OK, and on a correct diff it rambled about a
+ * non-defect; so they go only to the report, for the caller to check against the task.
+ * Listing every missing line was noise: 11 of 11 listed on 2026-10-05 were only reshaped
+ * (toBe to toEqual, a deeper key, an added argument, a loop nested one level), so an old
+ * assert is listed only when no new assert holds all its values, paired with its closest new one.
+ */
+interface RemovedAssert { path: string; text: string; now?: string }
+const STRING_RE = /"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`/g;
+const VALUE_RE = new RegExp(`${STRING_RE.source}|\\d+(?:\\.\\d+)?|([A-Za-z_$][\\w$]*)`, "g");
+const MATCHER_WORD_RE = /^(expect|assert\w*|not|resolves|rejects|to[A-Z]\w*)$/;
+const ASSERT_MAX_LINES = 15;
+
+// One normalised string per assert statement: from an assert line until its parentheses balance.
+function assertStatements(src: string): string[] {
+  const lines = src.split("\n");
+  const out: string[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    if (!ASSERT_LINE_RE.test(lines[i]!)) continue;
+    let depth = 0, end = i;
+    for (; end < Math.min(lines.length, i + ASSERT_MAX_LINES) - 1; end++) {
+      const code = lines[end]!.replace(STRING_RE, '""');
+      depth += (code.match(/\(/g)?.length ?? 0) - (code.match(/\)/g)?.length ?? 0);
+      if (depth <= 0) break;
+    }
+    out.push(lines.slice(i, end + 1).join(" ").replace(/\s+/g, " ").trim());
+  }
+  return out;
+}
+
+// Multisets of a statement's values (strings, numbers) and of its identifiers.
+function assertParts(stmt: string): { vals: Map<string, number>; ids: Map<string, number> } {
+  const vals = new Map<string, number>(), ids = new Map<string, number>();
+  for (const m of stmt.matchAll(VALUE_RE)) {
+    if (m[1] !== undefined && MATCHER_WORD_RE.test(m[1])) continue;
+    const into = m[1] !== undefined ? ids : vals;
+    const key = m[1] ?? (/^[\d]/.test(m[0]) ? `#${m[0]}` : m[0].slice(1, -1));
+    into.set(key, (into.get(key) ?? 0) + 1);
+  }
+  return { vals, ids };
+}
+
+function removedAsserts(changes: ProjectChange[]): { items: RemovedAssert[]; reshaped: number } {
+  const items: RemovedAssert[] = [];
+  let reshaped = 0;
+  const flat = (s: string) => s.replace(/\s+/g, "");
+  for (const c of changes) {
+    if (c.before === null || !TEST_FILE_RE.test(c.path)) continue;
+    const before = assertStatements(c.before);
+    const after = assertStatements(c.after ?? "").map((s) => ({ s, ...assertParts(s) }));
+    const had = new Set(before.map(flat)), has = new Set(after.map((a) => flat(a.s)));
+    const fresh = after.filter((a) => !had.has(flat(a.s)));
+    for (const old of new Set(before.filter((s) => !has.has(flat(s))))) {
+      const p = assertParts(old);
+      const key = p.vals.size > 0 ? "vals" : "ids"; // no values: fall back to the names it uses
+      const want = p[key];
+      // A string also counts when a new string holds it: toContain("x") became toBe("a x").
+      const held = (have: Map<string, number>, k: string) => key === "ids" || k.startsWith("#") ? have.get(k) ?? 0
+        : [...have].reduce((sum, [h, n]) => sum + (!h.startsWith("#") && h.includes(k) ? n : 0), 0);
+      if (after.some((a) => [...want].every(([k, n]) => held(a[key], k) >= n))) { reshaped++; continue; }
+      let now: string | undefined, best = 0;
+      for (const f of fresh) {
+        let shared = 0;
+        for (const [k, n] of want) shared += Math.min(n, f[key].get(k) ?? 0);
+        if (shared > best) { best = shared; now = f.s; }
+      }
+      items.push({ path: c.path, text: old, now });
+    }
+  }
+  return { items: items.slice(0, REMOVED_ASSERTS_MAX), reshaped };
+}
+// Bash with NO allowlist: Claude Code's own read-only check then passes rg -n/-l, grep, find,
+// ls, head, tail, wc and sed -n Np, and refuses `rg --pre prog`, `rg --files` and `sed w file`,
+// which an allowlisted `Bash(rg:*)` / `Bash(sed -n:*)` ran (probed 2026-10-05, Claude Code
+// 2.1.289). This build offers no Grep or Glob tool: `--tools` silently drops them, and an
+// agent given only Read guessed paths for 40 turns. acceptEdits still lets touch, rm, mkdir,
+// cp and `>` run inside the root, as it always did; the snapshot sees those in files git
+// sees, not in ignored ones. Edit only works in acceptEdits mode under -p.
+const AGENT_TOOLS = "Bash,Edit,Read";
+// git log/show pass the read-only check, and on E1 (2026-10-05) the agent spent ~15 of 54
+// calls digging through history it did not need. Refused, it gets "Permission ... denied"
+// and stops. Runners and builds only ever got "This command requires approval", which it
+// read as worth another try: 30 of 122 turns went on `deno check` in a real run
+// (2026-10-05), 6 on `bun test` in another. Denied outright, like git.
+const AGENT_DENIED = ["git", "deno", "bun", "bunx", "npx", "npm", "pnpm", "yarn", "node", "tsc", "eslint", "prettier",
+  "vitest", "jest", "python", "python3", "pytest", "cargo", "go", "make"].map((c) => `Bash(${c}:*)`).join(",");
+const agentSystem = (root: string) => [
+  "You work alone in the project in the working directory; nobody answers questions.",
+  `The project root is ${root}. Read and Edit need absolute paths: put that root, exactly, in front of each relative path.`,
+  "Find code through Bash with rg -n, rg -l, grep -n, find and ls (rg --files is refused; use find). Read files with Read (offset and limit for a long file).",
+  "Change files only with Edit. To create a file, Edit it with an empty old_string.",
+  "Do not run builds, tests, installs or git; they are refused. A script checks your work when you finish and sends you any errors.",
+  // 2026-10-08: no agent transcript so far had two tool calls in one reply; every read was a turn.
+  "When you need several files or searches, make all those calls in one reply.",
+  "Never edit files about auth, migrations, RLS, security definer or entitlements, or *.server.* files.",
+  // The core of the ponytail ladder (github.com/DietrichGebert/ponytail); --bare keeps the plugin's hooks out.
+  "Read the code the change touches first, then make the smallest change that does the task.",
+  "Before you write new code, use what exists: a helper in this project, then the standard library, then a dependency the project already has. Add no new dependency.",
+  "Fix a bug at its root: find every caller of the function you change and fix the shared function once.",
+  "Add nothing the task does not ask for: no new abstraction, option or file for later. Never drop input checks, error handling or security code to make a diff smaller.",
+  "When the task is done, reply with one line per file you changed, then one line naming anything you could not do.",
+].join("\n");
+
+/**
+ * Claude Code sends role:"system" messages inside `messages` (the date, reminders), and
+ * the Qwen chat template refuses a system message after the first ("System message must
+ * be at the beginning", HTTP 500). Each becomes a user turn in place, wrapped in
+ * <system-reminder>, so the cached prompt prefix does not move.
+ * Thinking goes off for every agent turn: at an 86K context each reply streamed 140-470 KB
+ * of thinking and took 27-72 s (server logs, 2026-10-05). The kwarg wins over a
+ * `thinking` field in the request (probed on llama-server's /v1/messages).
+ */
+function relayMessages(body: string, think: AgentThink = "off"): string {
+  let json: { messages?: { role?: string; content?: unknown }[]; chat_template_kwargs?: Record<string, unknown> };
+  try {
+    json = JSON.parse(body);
+  } catch {
+    return body;
+  }
+  // "plan": thinking until the agent's first Edit, so the plan gets it and the edit turns,
+  // at a large context, stay fast.
+  const edited = () => (json.messages ?? []).some((m) => m?.role === "assistant" && Array.isArray(m.content)
+    && (m.content as { type?: string; name?: string }[]).some((b) => b?.type === "tool_use" && b.name === "Edit"));
+  const thinking = think === "on" || (think === "plan" && !edited());
+  json.chat_template_kwargs = { ...json.chat_template_kwargs, enable_thinking: thinking };
+  // llama-server maps an Anthropic thinking budget to its per-request reasoning budget;
+  // a turn at the server's own budget streamed up to 1.1 MB and took 106 s (2026-10-08).
+  if (thinking) (json as Record<string, unknown>).thinking = { type: "enabled", budget_tokens: AGENT_THINK_BUDGET };
+  if (!Array.isArray(json.messages) || !json.messages.some((m) => m?.role === "system")) return JSON.stringify(json);
+  json.messages = json.messages.map((m) => {
+    if (m?.role !== "system") return m;
+    const text = typeof m.content === "string" ? m.content
+      : Array.isArray(m.content)
+        ? (m.content as { type?: string; text?: string }[]).filter((b) => b?.type === "text").map((b) => b.text ?? "").join("\n")
+        : "";
+    return { role: "user", content: [{ type: "text", text: `<system-reminder>\n${text}\n</system-reminder>` }] };
+  });
+  return JSON.stringify(json);
+}
+
+/** A relay on a free local port, between Claude Code and the model server. */
+type AgentThink = "off" | "plan" | "on";
+// Experiment switch, not for callers: DELEGATE_AGENT_THINK=plan|on.
+const AGENT_THINK: AgentThink = (["plan", "on"] as const).find((v) => v === process.env.DELEGATE_AGENT_THINK) ?? "off";
+const AGENT_THINK_BUDGET = Number(process.env.DELEGATE_AGENT_THINK_BUDGET) || 1024;
+
+function startRelay(upstream: string): { url: string; stop: () => void } {
+  const server = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    idleTimeout: 0,
+    async fetch(req) {
+      const url = new URL(req.url);
+      const headers = new Headers(req.headers);
+      headers.delete("host");
+      headers.delete("content-length");
+      let body: string | undefined;
+      if (req.method !== "GET" && req.method !== "HEAD") {
+        body = await req.text();
+        if (url.pathname.startsWith("/v1/messages")) body = relayMessages(body, AGENT_THINK);
+      }
+      try {
+        const res = await fetch(upstream + url.pathname + url.search, { method: req.method, headers, body });
+        // fetch has decoded the body, so the length and encoding headers no longer hold.
+        const out = new Headers(res.headers);
+        out.delete("content-encoding");
+        out.delete("content-length");
+        return new Response(res.body, { status: res.status, headers: out });
+      } catch (e) {
+        return Response.json({ type: "error", error: { type: "api_error", message: `relay: ${(e as Error).message}` } }, { status: 502 });
+      }
+    },
+  });
+  return { url: `http://127.0.0.1:${server.port}`, stop: () => server.stop(true) };
+}
+
+/** Regular files under root. The dirs named in `skip`, and symlinks, go to `skipped` instead. */
+function walkFiles(root: string, skip: string[], skipped: string[] = []): string[] {
+  const out: string[] = [];
+  const walk = (dir: string) => {
+    for (const e of readdirSync(join(root, dir), { withFileTypes: true })) {
+      const rel = dir ? `${dir}/${e.name}` : e.name;
+      if (e.isSymbolicLink() || (e.isDirectory() && skip.includes(e.name))) {
+        skipped.push(rel);
+      } else if (e.isDirectory()) {
+        walk(rel);
+      } else if (e.isFile()) {
+        out.push(rel);
+      }
+    }
+  };
+  walk("");
+  return out;
+}
+
+/** The project's files: git's view (tracked + untracked, not ignored) in a repo, else a walk. */
+function projectFiles(root: string): string[] {
+  const git = Bun.spawnSync(["git", "ls-files", "-co", "--exclude-standard", "-z"], { cwd: root, stdout: "pipe", stderr: "ignore" });
+  if (git.exitCode === 0) return git.stdout.toString().split("\0").filter(Boolean);
+  return walkFiles(root, SKIP_DIRS);
+}
+
+/** What projectFiles leaves out but a gate may need: node_modules, build output, .env. */
+function leftOutEntries(root: string): string[] {
+  const git = Bun.spawnSync(["git", "ls-files", "-oi", "--exclude-standard", "--directory", "-z"], { cwd: root, stdout: "pipe", stderr: "ignore" });
+  if (git.exitCode === 0) return git.stdout.toString().split("\0").filter(Boolean).map((p) => p.replace(/\/$/, ""));
+  const skipped: string[] = [];
+  walkFiles(root, SKIP_DIRS, skipped);
+  return skipped;
+}
+
+/**
+ * The agent works in a copy of the project, so the caller can go on editing during a run.
+ * Seen 2026-10-05 on a real app: the caller's own edits made during the run were counted as the
+ * agent's, the review called them defects, and the fix round was told to undo them.
+ * What git ignores (node_modules, .env, build output) is symlinked, so the gate runs as in
+ * the project. ponytail: writes through those links still reach the project (as before).
+ */
+async function makeWorkCopy(root: string): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), "delegate-agent-"));
+  for (const rel of projectFiles(root)) {
+    await mkdir(dirname(join(dir, rel)), { recursive: true });
+    await copyFile(join(root, rel), join(dir, rel)).catch(() => {}); // tracked but deleted, or a link to a dir
+  }
+  for (const rel of leftOutEntries(root)) {
+    await mkdir(dirname(join(dir, rel)), { recursive: true });
+    await symlink(join(root, rel), join(dir, rel)).catch(() => {});
+  }
+  return dir;
+}
+
+/**
+ * Puts the agent's changes into the project. A file that changed in the project during the
+ * run is left as it is and returned: the caller's edit wins.
+ */
+async function applyChanges(root: string, changes: ProjectChange[]): Promise<ProjectChange[]> {
+  const conflicts: ProjectChange[] = [];
+  for (const c of changes) {
+    const abs = resolveWithinRoot(root, c.path);
+    const now = existsSync(abs) ? await readFile(abs, "utf8") : null;
+    if (now === c.after) continue;
+    if (now !== c.before) {
+      conflicts.push(c);
+    } else if (c.after === null) {
+      await rm(abs, { force: true });
+    } else {
+      await mkdir(dirname(abs), { recursive: true });
+      await writeFile(abs, c.after);
+    }
+  }
+  return conflicts;
+}
+
+/** Text files up to SNAPSHOT_MAX_BYTES, path -> content: what the agent may have changed. */
+async function snapshotProject(root: string, files = projectFiles(root)): Promise<Map<string, string>> {
+  const snap = new Map<string, string>();
+  const decoder = new TextDecoder();
+  for (const rel of files) {
+    const abs = join(root, rel);
+    let size: number;
+    try {
+      const st = statSync(abs);
+      if (!st.isFile()) continue;
+      size = st.size;
+    } catch {
+      continue;
+    }
+    if (size > SNAPSHOT_MAX_BYTES) continue;
+    const bytes = await Bun.file(abs).bytes();
+    if (bytes.subarray(0, 1024).includes(0)) continue;
+    snap.set(rel, decoder.decode(bytes));
+  }
+  return snap;
+}
+
+interface ProjectChange {
+  path: string;
+  before: string | null;
+  after: string | null;
+}
+
+function changesBetween(before: Map<string, string>, after: Map<string, string>): ProjectChange[] {
+  const out: ProjectChange[] = [];
+  for (const p of new Set([...before.keys(), ...after.keys()])) {
+    const b = before.get(p) ?? null;
+    const a = after.get(p) ?? null;
+    if (b !== a) out.push({ path: p, before: b, after: a });
+  }
+  return out.sort((x, y) => x.path.localeCompare(y.path));
+}
+
+/** Puts each changed file back as it was before the change. */
+async function restoreChanges(root: string, changes: ProjectChange[]): Promise<void> {
+  for (const c of changes) {
+    const abs = resolveWithinRoot(root, c.path);
+    if (c.before === null) await rm(abs, { force: true });
+    else {
+      await mkdir(dirname(abs), { recursive: true });
+      await writeFile(abs, c.before);
+    }
+  }
+}
+
+const TIME_UP = "stopped at the time limit";
+
+interface AgentRun {
+  /** False when the run never got going (no CLI, server errors): nothing to check. */
+  ran: boolean;
+  sessionId: string | null;
+  reply: string;
+  turns: number;
+  outOfTurns: boolean;
+  note: string;
+  elapsedMs: number;
+}
+
+/** One `claude -p` run (or a resume of the session) against the relay. */
+async function runClaude(
+  prompt: string,
+  sessionId: string | null,
+  o: { root: string; relayUrl: string; model: string; ctx: number; maxTurns: number; timeoutMs: number },
+): Promise<AgentRun> {
+  const started = Date.now();
+  const done = (r: Omit<AgentRun, "elapsedMs">): AgentRun => ({ ...r, elapsedMs: Date.now() - started });
+  const bin = process.env.DELEGATE_CLAUDE_BIN || Bun.which("claude");
+  if (!bin) return done({ ran: false, sessionId, reply: "", turns: 0, outOfTurns: false, note: "cannot find the claude CLI on PATH" });
+  const cmd = [
+    bin, "-p", prompt, "--bare", "--restricted", "--strict-mcp-config", "--model", o.model,
+    "--tools", AGENT_TOOLS, "--disallowedTools", AGENT_DENIED, "--permission-mode", "acceptEdits",
+    "--append-system-prompt", agentSystem(o.root), "--max-turns", String(o.maxTurns), "--output-format", "json",
+    ...(sessionId ? ["--resume", sessionId] : []),
+  ];
+  // A clean environment: the caller's own CLAUDE_* and ANTHROPIC_* settings (a desktop
+  // session's entrypoint, OAuth, hooks) must not reach the child.
+  const env: Record<string, string> = {
+    HOME: process.env.HOME ?? homedir(), PATH: process.env.PATH ?? "", LANG: process.env.LANG ?? "C.UTF-8", TERM: "dumb",
+    ANTHROPIC_BASE_URL: o.relayUrl, ANTHROPIC_API_KEY: "local",
+    ANTHROPIC_DEFAULT_HAIKU_MODEL: o.model, ANTHROPIC_DEFAULT_SONNET_MODEL: o.model, ANTHROPIC_DEFAULT_OPUS_MODEL: o.model,
+    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1", CLAUDE_CODE_MAX_CONTEXT_TOKENS: String(o.ctx),
+  };
+  let proc: ReturnType<typeof Bun.spawn<"ignore", "pipe", "pipe">>;
+  try {
+    proc = Bun.spawn(cmd, { cwd: o.root, env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+  } catch (e) {
+    return done({ ran: false, sessionId, reply: "", turns: 0, outOfTurns: false, note: `cannot run "${bin}": ${(e as Error).message}` });
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timedOut = new Promise<null>((r) => { timer = setTimeout(() => r(null), o.timeoutMs); });
+  const finished = Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
+  const res = await Promise.race([finished, timedOut]);
+  clearTimeout(timer);
+  if (res === null) {
+    proc.kill("SIGKILL");
+    return done({ ran: true, sessionId, reply: "", turns: 0, outOfTurns: false, note: TIME_UP });
+  }
+  const [stdout, stderr, code] = res;
+  let d: { session_id?: string; result?: string; num_turns?: number; is_error?: boolean; subtype?: string; terminal_reason?: string };
+  try {
+    d = JSON.parse(stdout.trim());
+  } catch {
+    const why = (stderr.trim() || stdout.trim()).split("\n").filter((l) => !l.includes("unrecognized_model")).join(" ").slice(0, 400);
+    return done({ ran: false, sessionId, reply: "", turns: 0, outOfTurns: false, note: `claude exited ${code} without a result: ${why || "(no output)"}` });
+  }
+  const outOfTurns = d.subtype === "error_max_turns";
+  const failed = d.is_error === true && !outOfTurns;
+  return done({
+    ran: !failed || (d.num_turns ?? 0) > 1,
+    sessionId: d.session_id ?? sessionId,
+    reply: (d.result ?? "").trim(),
+    turns: d.num_turns ?? 0,
+    outOfTurns,
+    note: failed ? `the run ended with ${d.terminal_reason ?? d.subtype ?? "an error"}: ${(d.result ?? "").slice(0, 300)}` : "",
+  });
+}
+
+async function mainAgent(
+  spec: AgentSpec,
+  flags: Record<string, string | boolean>,
+  base: { root: string; url: string; model: string | null; ctx: number | null },
+  lockWait: number,
+) {
+  rejectUnknownKeys(spec, AGENT_KEYS, "agent spec");
+  if (typeof spec.agent !== "string" || !spec.agent.trim()) die(`"agent" must be a non-empty string`, 4);
+  const isArgvList = (v: unknown) => Array.isArray(v) && v.every((c) => isStringArray(c) && c.length > 0);
+  if (spec.verify !== undefined && (!isArgvList(spec.verify) || spec.verify.length === 0)) {
+    die(`"verify" must be a non-empty array of argv arrays, e.g. [["/usr/bin/node","--check","x.js"]]`, 4);
+  }
+  if (spec.fix !== undefined && !isArgvList(spec.fix)) die(`"fix" must be an array of argv arrays`, 4);
+  if (spec.assert !== undefined && !Array.isArray(spec.assert)) die(`"assert" must be an array`, 4);
+  if (spec.review !== undefined && typeof spec.review !== "boolean") die(`"review" must be a boolean`, 4);
+  if (spec.maxTurns !== undefined && (typeof spec.maxTurns !== "number" || !(spec.maxTurns >= 1))) die(`"maxTurns" must be a number >= 1`, 4);
+  if (spec.maxSeconds !== undefined && (typeof spec.maxSeconds !== "number" || !(spec.maxSeconds >= 1))) die(`"maxSeconds" must be a number >= 1`, 4);
+  const asserts = (spec.assert ?? []).map((a, i) => normalizeAssert(a, `assert[${i}]`));
+  const task = spec.agent.trim();
+  const { root } = base;
+  const maxTurns = numberFlag(flags, "max-turns", spec.maxTurns ?? DEFAULT_AGENT_TURNS);
+  const maxRetries = numberFlag(flags, "max-retries", DEFAULT_AGENT_RETRIES);
+  const maxSeconds = numberFlag(flags, "max-seconds", spec.maxSeconds ?? DEFAULT_AGENT_SECONDS);
+  const gateTimeoutMs = numberFlag(flags, "gate-timeout", DEFAULT_GATE_TIMEOUT_S) * 1000;
+  const reviewOn = !flags["no-review"] && spec.review !== false;
+  const pass: PassSpec = { task, scope: [], verify: spec.verify, fix: spec.fix };
+  // Without a verify gate or a tsconfig there is nothing to run; the report says so.
+  const gated = spec.verify !== undefined || existsSync(join(root, "tsconfig.json"));
+  const gate = gated ? gateLabel(pass, root) : "none";
+
+  const wait = await acquireLock(base.url, "agent", root, lockWait);
+  const { model, ctx } = await checkServer(base.url, base.model, base.ctx);
+  const workDir = await mkdtemp(join(tmpdir(), "delegate-loop-"));
+  const started = Date.now();
+  const left = () => started + maxSeconds * 1000 - Date.now();
+  let timedOut = false;
+  const timeUp = (what: string) => {
+    timedOut = true;
+    return `the ${maxSeconds}s time limit ${what} (raise --max-seconds for a big task)`;
+  };
+  const work = await makeWorkCopy(root);
+  const snap = async () => snapshotProject(work, walkFiles(work, []));
+  let conflicts: ProjectChange[] = [];
+  const warnings: string[] = [];
+  let green = false;
+  let note = "";
+  let lastErrors = "";
+  let attempts = 0;
+  let turns = 0;
+  let reply = "";
+  let review = reviewOn ? "skipped" : "off";
+  let reviewNotes = "";
+  let changes: ProjectChange[] = [];
+  let outcome: AssertOutcome = { total: asserts.length, matched: 0, failures: [] };
+  let known: string[] = [];
+  let leftOut = { count: 0, files: [] as string[] };
+  let outOfTurns = false; // the last round ended on the turn limit
+  const relay = startRelay(base.url);
+  try {
+    // A gate that already fails is the baseline, not a refusal. Seen on 2 of 6 real runs
+    // (2026-10-05): the caller had changed a shared file on purpose and handed the broken
+    // callers to the agent. The agent is shown the errors; afterwards only new errors, or
+    // errors in files it changed, count against it.
+    if (gated) {
+      const pre = await runGate(work, pass, [], true, gateTimeoutMs);
+      log(`[agent] gate pre-flight (${gate}): ${pre.length === 0 ? "clean" : "FAILING"}`);
+      if (pre.some((f) => /\n(cannot run "|timed out after \d+s)/.test(f))) {
+        note = "gate cannot run";
+        lastErrors = pre.join("\n\n");
+      } else {
+        known = pre;
+      }
+    }
+    const baseline = note ? new Map<string, string>() : await snap();
+    if (!note) log(`[agent] ${baseline.size} files copied to ${work}; model ${model} through the relay at ${relay.url}`);
+    let session: string | null = null;
+    let prompt = known.length === 0 ? task
+      : `${task}\n\nBefore your change, the checks already fail with these errors. Fix the ones this task is about and leave the rest:\n\n${truncate(known.join("\n\n"), KNOWN_ERRORS_CHARS)}`;
+    const ro = { root: work, relayUrl: relay.url, model, ctx, maxTurns };
+
+    /** Runs the agent once and checks the whole result. Empty failures means green. */
+    const round = async (): Promise<string[] | null> => {
+      const run = await runClaude(prompt, session, { ...ro, timeoutMs: left() });
+      session = run.sessionId;
+      turns += run.turns;
+      if (run.reply) reply = run.reply.replaceAll(work, root);
+      if (run.note === TIME_UP) warnings.push(timeUp("stopped the agent mid-round; its work may be unfinished"));
+      log(`  ${run.turns} turn(s), ${Math.round(run.elapsedMs / 1000)}s${run.note ? `; ${run.note}` : ""}`);
+      if (!run.ran) {
+        note = "agent run failed";
+        lastErrors = run.note;
+        return null;
+      }
+      outOfTurns = run.outOfTurns;
+      changes = changesBetween(baseline, await snap());
+      const failures: string[] = [];
+      const offLimits = changes.filter((c) => boundaryReason(work, resolveWithinRoot(work, c.path)) !== null);
+      if (offLimits.length > 0) {
+        await restoreChanges(work, offLimits);
+        changes = changes.filter((c) => !offLimits.includes(c));
+        log(`  reverted off-limits edits: ${offLimits.map((c) => c.path).join(", ")}`);
+        failures.push(`--- off limits ---\nYour edits to ${offLimits.map((c) => c.path).join(", ")} were reverted: those files may not be changed. Do the task without them.`);
+      }
+      if (changes.length === 0) {
+        failures.push("--- no change ---\nNo file has changed. Do the task: change the files with Edit.");
+        return failures;
+      }
+      log(`  changed: ${changes.map((c) => c.path).join(", ")}`);
+      const scope = changes.filter((c) => c.after !== null).map((c) => c.path);
+      const lintable = scope.filter((p) => LINTABLE_RE.test(p));
+      if (gated) {
+        await autoFix(work, pass, scope, lintable, gateTimeoutMs);
+        const gateRun = newGateErrors(known, await runGate(work, pass, lintable, false, gateTimeoutMs), new Set(scope));
+        failures.push(...gateRun.failures);
+        leftOut = { count: gateRun.leftOut, files: gateRun.leftOutFiles };
+      }
+      outcome = await checkAsserts(work, asserts, scope);
+      if (outcome.failures.length > 0) failures.push(`--- contract checks ---\n${outcome.failures.join("\n")}`);
+      return failures;
+    };
+
+    for (let attempt = 1; !note && attempt <= 1 + maxRetries; attempt++) {
+      if (attempt > 1 && left() < MIN_AGENT_ROUND_MS) {
+        warnings.push(timeUp(`left no time for round ${attempt}`));
+        break;
+      }
+      attempts = attempt;
+      log(`[agent] round ${attempt}/${1 + maxRetries}: ${session ? `resuming ${session}` : "new session"}`);
+      const failures = await round();
+      if (failures === null) break;
+      if (failures.length === 0) {
+        green = true;
+        break;
+      }
+      lastErrors = failures.join("\n\n");
+      log(`  round ${attempt} failed verification:\n${truncate(lastErrors, 1200)}`);
+      prompt = `The checks on your changes failed:\n\n${truncate(lastErrors, MAX_ERROR_CHARS)}\n\nFix these with Edit. Change nothing else.`;
+    }
+
+    /** One more round on a green result; one that does not come back green is rolled back. */
+    const extraRound = async (what: string, text: string): Promise<boolean> => {
+      log(`[agent] ${what}`);
+      const verified = await snap();
+      const verifiedChanges = changes;
+      const verifiedOutcome = outcome;
+      attempts++;
+      prompt = text;
+      const failures = await round();
+      if (failures !== null && failures.length === 0) return true;
+      await restoreChanges(work, changesBetween(verified, await snap()));
+      changes = verifiedChanges;
+      outcome = verifiedOutcome;
+      if (note === "agent run failed") note = "";
+      log(`  not green; rolled back to the verified version`);
+      return false;
+    };
+
+    // --- Out of turns but green: the gate checks types, not that every part of the task is
+    //     done. Seen 2026-10-08 (E2, a 2-file sku change; a real 4-file run on 2026-10-05):
+    //     green after using all 60 turns, with nothing to say whether work was left.
+    if (green && outOfTurns && left() >= MIN_AGENT_ROUND_MS) {
+      outOfTurns = false;
+      await extraRound("out of turns while green: one round to finish",
+        "You used all your turns before you said you were done. The checks pass. If any part of the task is not done yet, finish it now with Edit. If all of it is done, change nothing. Then reply with one line per file you changed, then one line naming anything you could not do.");
+    }
+
+    // --- Old asserts whose values changed: the agent names the task words that ask for each,
+    //     or puts the old behaviour back. E1, thinking off, 4 of 8 runs (2026-10-05/08): it
+    //     rewrote the 4+ tile grid the task left alone and changed the old assert to match, and
+    //     the review said OK each time. After: 3 of 3 right, one of them put right by this round.
+    const changedAsserts = green ? removedAsserts(changes).items : [];
+    if (changedAsserts.length > 0 && left() >= MIN_AGENT_ROUND_MS) {
+      await extraRound(`asking about ${changedAsserts.length} changed old assert(s)`, [
+        "Your change rewrote these existing test asserts (the old one, then the closest new one):",
+        "",
+        ...changedAsserts.flatMap((r) => [`${r.path}: ${r.text}`, ...(r.now ? [`  now: ${r.now}`] : [])]),
+        "",
+        "For each, find the words in the task that ask for that change in behaviour. Where the task asks for it, leave it.",
+        "Where it does not, the old behaviour must stay: put it back in the code with Edit, and put the old assert back.",
+        "Change nothing else. Then reply with one line per assert: kept, quoting the task words, or restored.",
+      ].join("\n"));
+    }
+
+    // --- Self-review of the green result. Its findings go to the caller; nothing is changed.
+    //     Its fixes made things worse every time they were looked at: on E1 (2026-10-05) it
+    //     "fixed" correct code and its tests; on E2 (2026-10-08) both fixes rewrote a deliberate
+    //     choice, one claiming code was missing that was in the diff.
+    if (green && reviewOn && left() < MIN_AGENT_ROUND_MS) {
+      review = "no-time";
+      warnings.push(timeUp("left no time for the self-review"));
+    } else if (green && reviewOn) {
+      log(`[agent] self-review`);
+      const sections: string[] = [];
+      for (const c of changes) {
+        sections.push(c.after === null
+          ? `--- ${c.path}: deleted ---`
+          : `--- ${c.path}: unified diff of the change (+ added, - removed) ---\n${await unifiedDiff(workDir, c.path, c.before, c.after, REVIEW_DIFF_CONTEXT)}`);
+      }
+      const ropts: RunOptions = {
+        root: work, url: base.url, model, ctx, maxRetries, maxTokens: DEFAULT_MAX_TOKENS,
+        review: true, gateTimeoutMs, workDir,
+      };
+      try {
+        const findings = await reviewFiles(task, asserts.map(describeAssertion), sections, ropts);
+        review = findings === null ? "OK" : "found";
+        if (findings !== null) {
+          log(`  review found:\n${findings}`);
+          reviewNotes = findings;
+        }
+      } catch (e) {
+        log(`  review request failed: ${(e as Error).message}`);
+        review = "error";
+      }
+    }
+    // Into the project only now, so the caller's edits during the run were never touched.
+    conflicts = await applyChanges(root, changes);
+  } finally {
+    relay.stop();
+  }
+  if (conflicts.length === 0) await rm(work, { recursive: true, force: true });
+  lastErrors = lastErrors.replaceAll(work, root);
+
+  const files: string[] = [];
+  for (const c of changes) {
+    if (c.after === null) {
+      files.push(`${c.path}:deleted`);
+      continue;
+    }
+    const { added, removed } = c.before === null ? { added: countLines(c.after), removed: 0 } : diffCounts(await unifiedDiff(workDir, c.path, c.before, c.after));
+    files.push(fileTag({ path: c.path, lines: countLines(c.after), isNew: c.before === null, added, removed }));
+  }
+  await rm(workDir, { recursive: true, force: true });
+  const elapsed = Math.round((Date.now() - started) / 1000);
+  const asserted = outcome.total > 0 ? `${outcome.matched}/${outcome.total}` : "n/a";
+  console.log(
+    `SUMMARY: pass=agent status=${green ? "green" : "failed"} files=${files.join(",") || "none"} gate=${gate} ` +
+    `attempts=${attempts} asserts=${asserted} review=${review} turns=${turns} elapsed=${elapsed}s` + (note ? ` note="${note}"` : ""),
+  );
+  if (reply) console.log(`AGENT: ${truncate(reply.replace(/\s*\n\s*/g, " | "), AGENT_REPLY_CHARS)}`);
+  if (outOfTurns) warnings.push(`the agent used all ${maxTurns} turns in its last round; its work may be unfinished (raise --max-turns or narrow the task)`);
+  for (const w of warnings) console.log(`WARNING: ${w}`);
+  const removed = removedAsserts(changes);
+  if (removed.items.length > 0) {
+    const lines = removed.items.flatMap((r) => [`  ${r.path}: ${r.text}`, ...(r.now ? [`    now: ${r.now}`] : [])]);
+    if (removed.reshaped > 0) lines.push(`  (${removed.reshaped} more asserts reshaped with the same values; not listed)`);
+    console.log(`REMOVED ASSERTS (old checks whose values changed; check the task asked for each):\n${lines.join("\n")}`);
+  }
+  if (green && !gated) console.log(`WARNING: no gate ran (no tsconfig.json in root and no "verify"); only the asserts and the review checked the work.`);
+  if (leftOut.count > 0) {
+    console.log(`WARNING: the gate already failed before the run; ${leftOut.count} of those error(s) remain in files the agent did not change` +
+      `${leftOut.files.length > 0 ? `: ${leftOut.files.join(", ")}` : ""} (not counted against it).`);
+  }
+  if (reviewNotes) {
+    console.log(`REVIEW: pass=agent found (not applied; it is often wrong, check each against the task):\n${reviewNotes.split("\n").map((l) => `  ${l}`).join("\n")}`);
+  }
+  for (const c of conflicts) {
+    console.log(`CONFLICT: ${c.path} changed in the project during the run, so the agent's change was not applied. ` +
+      (c.after === null ? "The agent deleted it." : `Its version: ${join(work, c.path)}`));
+  }
+  const waited = waitNote(wait);
+  if (waited) console.log(waited);
+  const logNote = flags.log ? ` Log: ${flags.log}` : "";
+  if (green) {
+    console.log(`STATUS: green — the agent's changes verified in ${elapsed}s.`);
+  } else {
+    const reason = note || (timedOut ? `time limit (${maxSeconds}s) reached` : `retries exhausted (${attempts} rounds)`);
+    console.log(`STATUS: failed — ${reason}. ${elapsed}s.${logNote}`);
+    const fix = !note && timedOut
+      ? "Split the task, or raise --max-seconds (past ~540 s the Bash call moves to the background). Changed files are in the project for you to inspect."
+      : note === "agent run failed"
+      ? "The agent never got going; the error below says why (no claude CLI on PATH, or the model server refused the requests: check that it serves /v1/messages)."
+      : note ? failureFix(note)
+      : "Read the errors. Name the files and functions in the task, or use write mode with a contract and a scope. Changed files stay on disk for you to inspect.";
+    console.log(`FIX: ${fix}`);
+    if (lastErrors) {
+      if (lastErrors.length > REPORT_ERROR_CHARS) log(`\n--- last errors (whole) ---\n${truncate(lastErrors, MAX_ERROR_CHARS)}`);
+      console.log(`\n--- last errors ---\n${lastErrors.length > REPORT_ERROR_CHARS ? `${lastErrors.slice(0, REPORT_ERROR_CHARS)}\n...[${lastErrors.length - REPORT_ERROR_CHARS} more chars in the log]` : lastErrors}`);
+    }
+  }
+  recordUsage({
+    mode: "agent", root, status: green ? "green" : "failed", attempts, turns, elapsed,
+    files: changes.map((c) => `${c.path}:${c.after === null ? "deleted" : countLines(c.after)}`),
+    ...(green ? {} : { note: note || "retries exhausted" }),
+    ...(wait.holder ? { waited: wait.waitedS } : {}),
+    task: task.replace(/\s+/g, " ").slice(0, 200),
+  });
+  process.exit(green ? 0 : 2);
+}
+
+// ---------------------------------------------------------------------------
 // CLI
 // ---------------------------------------------------------------------------
 
+// allow-dirty-gate does nothing since 2026-10-08 (a failing gate is the baseline); still accepted.
 const BOOLEAN_FLAGS = new Set(["help", "diff", "no-review", "allow-dirty-gate", "stdin"]);
 const VALUE_FLAGS = new Set([
-  "root", "model", "url", "max-retries", "max-tokens", "ctx", "log", "lock-wait", "gate-timeout", "ask", "read-budget", "max-turns",
-  "max-read-chars", "max-file-bytes", "tool-turn-tokens", "presence-penalty",
+  "root", "model", "url", "max-retries", "max-tokens", "ctx", "log", "lock-wait", "gate-timeout", "ask", "agent", "read-budget", "max-turns",
+  "max-seconds", "from", "max-read-chars", "max-file-bytes", "tool-turn-tokens", "presence-penalty",
 ]);
+
+const LIST_FLAGS = new Set(["verify"]); // may be given more than once
 
 function parseArgs(argv: string[]) {
   const flags: Record<string, string | boolean> = {};
   const positional: string[] = [];
+  const lists: Record<string, string[]> = {};
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "-h") { flags.help = true; continue; }
     if (!a.startsWith("--")) { positional.push(a); continue; }
     const name = a.slice(2);
     if (BOOLEAN_FLAGS.has(name)) { flags[name] = true; continue; }
-    if (VALUE_FLAGS.has(name)) {
+    if (VALUE_FLAGS.has(name) || LIST_FLAGS.has(name)) {
       const v = argv[++i];
       if (v === undefined) die(`--${name} needs a value`, 4);
-      flags[name] = v;
+      if (LIST_FLAGS.has(name)) (lists[name] ??= []).push(v);
+      else flags[name] = v;
       continue;
     }
     die(`unknown option --${name} (see --help)`, 4);
   }
-  return { flags, positional };
+  return { flags, positional, lists };
 }
 
 const HELP = `delegate-loop — hand work to a local model and print a short report.
@@ -1964,12 +3192,14 @@ Usage:
   delegate-loop.ts <spec.json> [options]            write mode (spec has task/scope or passes)
                                                     or ask mode (spec has "ask")
   delegate-loop.ts --ask "question" --root DIR      ask mode without a spec file
+  delegate-loop.ts --agent "task" --root DIR        agent mode without a spec file
 
 Options:
   --root DIR           Target project root (overrides spec.root)
   --model NAME         Model id (else spec.model, DELEGATE_MODEL, the config file, or the only model served)
   --url URL            Server base URL (else DELEGATE_URL, the config file, or ${FALLBACK_URL})
-  --max-tokens N       Generation budget per model call (default: ${DEFAULT_MAX_TOKENS}; write mode grows it on truncation)
+  --max-tokens N       Generation budget per model call (default: ${DEFAULT_MAX_TOKENS}). In write mode a floor: a
+                       full-mode pass raises it to fit re-emitting its files, truncation doubles it (max ${MAX_TOKEN_CEILING})
   --ctx N              Context ceiling in tokens, checked before every model call (else DELEGATE_CTX, the
                        config file, the size the server reports at /props, or ${FALLBACK_CTX})
   --log FILE           Write progress to FILE instead of stderr; stdout is then the report only
@@ -1979,28 +3209,45 @@ Write mode:
   --max-retries N      Retries after the first attempt (default: ${DEFAULT_MAX_RETRIES})
   --diff               Print a unified diff of every file written, after the report
   --no-review          Skip the model's self-review pass
-  --allow-dirty-gate   Continue even if the gate already fails on the unchanged tree
+  --from NAME          Start at this pass (its name or 1-based number); the passes before it are skipped.
+                       For re-running a batch after a failed pass, once its spec is fixed
   --gate-timeout N     Seconds one gate command may run before it is killed and counted as failed
                        (default: ${DEFAULT_GATE_TIMEOUT_S}; 0 = no limit)
 Ask mode:
-  --ask QUESTION       The question (or put "ask" in the spec)
+  --ask QUESTION       The question (or put "ask" in the spec). "-" reads it from stdin (a quoted heredoc)
   --read-budget N      Max read_file calls (default: ${DEFAULT_READ_BUDGET}); list_dir and grep are free
   --max-turns N        Max model turns (default: ${DEFAULT_MAX_TURNS})
+  --max-seconds N      After N seconds the model must answer with what it has (default: ${DEFAULT_ASK_SECONDS}),
+                       so an ask fits one foreground Bash call
   --max-read-chars N   Per-file char cap before head/tail truncation (default: ${DEFAULT_MAX_READ_CHARS})
   --max-file-bytes N   Refuse to read files larger than this (default: ${DEFAULT_MAX_FILE_BYTES})
   --tool-turn-tokens N Budget of a turn that may call tools (default: ${DEFAULT_TOOL_TURN_TOKENS}); an answer that
                        outgrows it is asked for again with --max-tokens
   --presence-penalty N Sampling presence penalty (default: ${DEFAULT_PRESENCE_PENALTY}); guards against repetition loops
   --stdin              Attach stdin to the question, e.g. tail -500 x.log | delegate-loop.ts --ask "..." --stdin
+Agent mode:
+  --agent TASK         The task (or put "agent" in the spec, with optional assert, verify, fix,
+                       maxTurns, maxSeconds, review). "-" reads it from stdin (a quoted heredoc)
+  --verify "CMD ARGS"  A gate command, split on spaces, program found on PATH; repeat for more.
+                       Replaces tsc+eslint, so add --verify "bunx tsc --noEmit" to keep tsc
+  --max-turns N        Agent turns per round (default: ${DEFAULT_AGENT_TURNS})
+  --max-retries N      Rounds after the first that get the failed checks back (default: ${DEFAULT_AGENT_RETRIES})
+  --max-seconds N      Time for the whole run (default: ${DEFAULT_AGENT_SECONDS}); the agent works in a copy of
+                       the project, and its changes reach the project at the end
+  --no-review, --gate-timeout N   as in write mode. A gate that already fails is no reason to stop:
+                       those errors are shown to the agent, and only new ones, or ones in files it
+                       changed, count
 
 Settings, first match wins: flag > environment > config file > detection > built-in.
 The config file is ${CONFIG_PATH} (DELEGATE_CONFIG moves it) and holds {"url", "model",
-"ctx"}. The server is anything OpenAI-compatible with streaming and tool calls:
-llama-server, llama-swap, Ollama, LM Studio, vLLM. llama-server reports its context
-size at /props (behind llama-swap, /upstream/<model>/props); other servers do not,
-so set "ctx" to the model's real context size or prompts that overflow it are cut
-by the server without a word. DELEGATE_USAGE_LOG and DELEGATE_LOCK_DIR move the usage
-log (${USAGE_LOG}) and the lock directory.
+"ctx"}; a spec's "model" sits between --model and DELEGATE_MODEL. With no model set,
+the only model the server lists is used. The server is anything OpenAI-compatible with
+streaming and tool calls: llama-server, llama-swap, Ollama, LM Studio, vLLM. Agent mode
+also needs the Anthropic Messages API (/v1/messages) on the same server. llama-server
+reports its context size at /props (behind llama-swap, /upstream/<model>/props); other
+servers do not, so set "ctx" to the model's real context size or prompts that overflow
+it are cut by the server without a word. DELEGATE_USAGE_LOG and DELEGATE_LOCK_DIR move
+the usage log (${USAGE_LOG}) and the lock directory.
 
 Ask mode is read-only: the model explores the project with read_file, list_dir
 and grep (sandboxed to root, binaries refused, reads budgeted) and prints its
@@ -2009,7 +3256,19 @@ the local model, not in the caller's context. Each distinct call runs once. A tu
 that is cut off, makes more than ${MAX_TOOL_CALLS_PER_TURN} calls, or holds a malformed call is thrown away
 and retried once; a second bad turn ends tool use and a WARNING says so. ${STALL_TURNS} turns in a
 row that only repeat earlier calls end tool use too. A WARNING also says when the
-answer was forced because the turns or the context ran out.
+answer was forced because the turns or the context ran out. The model is told to keep
+answers short: an inventory as a bare list, anything else under about 200 words
+unless the question sets a length.
+
+Agent mode runs headless Claude Code (claude -p --bare --restricted) on the local
+model, through a relay that turns Claude Code's mid-conversation system messages
+into user turns (the Qwen template refuses them). It gets Read, Edit and look-only
+Bash (rg, grep, ls, head, tail, wc, sed -n), finds the files itself, and resumes its
+session with the errors when the checks fail. Afterwards the script compares the
+project to a snapshot, reverts edits to hard-boundary paths, runs the fix and the
+gate on the changed files (tsc+eslint when root has a tsconfig.json, else "verify",
+else none), the asserts, and a self-review. Needs the claude CLI on PATH
+(DELEGATE_CLAUDE_BIN overrides it).
 
 One run at a time: the server has one slot, so a second run waits for the first
 (see --lock-wait) and prints a NOTE saying how long it waited and for whom.
@@ -2026,8 +3285,6 @@ Spec (JSON), write mode, one pass:
       { "regex": "^import .* from \\"\\\\./types\\"" }
     ],
     "verify": [["/usr/bin/python3", "-m", "py_compile", "x.py"]],
-    "maxTokens": 4000,
-    "patch": false,
     "review": true
   }
 
@@ -2035,11 +3292,22 @@ Several passes: replace "task"/"scope"/... with "passes": [ {...}, {...} ]. They
 in order in one process (the model loads once), a later pass may list an earlier
 pass's output in "context", and a failing pass stops the batch.
 
-"patch": true — for a file too big to re-emit whole. The model answers with
-<<<EDIT path>>> <<<SEARCH>>> old lines <<<REPLACE>>> new lines <<<END>>> blocks,
-applied to the original file, all or nothing. SEARCH must match exactly one place
-(trailing whitespace and indentation are forgiven). New files still use <<<FILE>>>.
-The self-review is shown the diff, not the whole file.
+"patch" — leave it out. A pass whose scope files all exist runs in patch mode; a pass
+with any new scope file runs in full mode. true or false forces one. Patch mode: the
+model answers with <<<EDIT path>>> <<<SEARCH>>> old lines <<<REPLACE>>> new lines
+<<<END>>> blocks, applied to the original file, all or nothing. SEARCH must match
+exactly one place (trailing whitespace and indentation are forgiven). A new file in a
+patch pass is still written whole with <<<FILE>>>. The self-review is shown the diff.
+Full mode: the model re-emits each file whole in <<<FILE>>> blocks. On Bonsai 2 27B patch
+mode was exact up to 2689 lines and faster; a whole re-emit that long changed code it
+was not asked to touch. Force "patch": false only to rewrite most of a file.
+
+Budget: leave "maxTokens" out. A full-mode pass sizes its budget to re-emit its existing
+scope files whole (re-emitted code runs about 10 tokens per line):
+ceil(chars / ${REEMIT_CHARS_PER_TOKEN} * ${REEMIT_MARGIN}) + ${REEMIT_EXTRA_TOKENS} tokens, at most ${MAX_TOKEN_CEILING}. A truncated reply doubles
+it without spending a retry. "maxTokens" (or --max-tokens) only sets a floor. Patch
+passes use it as given (default ${DEFAULT_MAX_TOKENS}). A pass whose prompt plus budget does not
+fit the context is refused before any model call.
 
 "assert" — contract checks. A plain string is literal text that must appear in a
 scope file (whitespace-tolerant, no escaping needed). {"text": ..., "absent": true}
@@ -2047,12 +3315,22 @@ must NOT appear. {"regex": ...} is a JavaScript regex. Failures are fed back to 
 model like compiler errors, so the loop self-corrects on the contract.
 
 "verify" — the gate for non-TypeScript projects: argv arrays run in root, all must
-exit 0. Without it the gate is tsc + eslint on the scope files, which needs
-tsconfig.json and an eslint config in root. Check only files that already exist.
+exit 0. Without it the gate is tsc + eslint on the scope files (tsc alone when root
+has no eslint config), which needs tsconfig.json in root. Check only files that
+already exist.
+
+"fix" — formatters run on the scope files after each write, before the gate, exit
+codes ignored: [["/usr/bin/ruff","format","x.py"]]. The default gate runs
+eslint --fix on its scope files first, so prettier and other fixable lint never cost
+a retry.
 
 Refuses paths that name: auth, migrations, RLS, security definer, entitlements,
 .server.* — on the declared scope/context and on every path the model returns.
 
+Spec keys. Write, per pass: ${PASS_KEYS.join(", ")}.
+Top level: root, model, and either those pass keys or "passes", next to which
+${PASS_DEFAULT_KEYS.join(", ")} are defaults for every pass.
+Ask: ${ASK_KEYS.join(", ")}.
 A spec with an unknown key, an assert "file" outside "scope", or (per pass) a
 "context" file that does not exist is refused before any model call.
 
@@ -2142,7 +3420,11 @@ function ticketsAhead(queueDir: string, mine: string): string[] {
 async function acquireLock(url: string, mode: string, root: string, waitS: number): Promise<LockWait> {
   const path = lockPath(url);
   const queueDir = `${path}.queue`;
-  mkdirSync(queueDir, { recursive: true });
+  try {
+    mkdirSync(queueDir, { recursive: true });
+  } catch (e) {
+    die(`cannot create the run lock directory ${queueDir} (${(e as NodeJS.ErrnoException).code ?? (e as Error).message}). Point DELEGATE_LOCK_DIR at a writable directory`, 4);
+  }
   const started = Date.now();
   const info = JSON.stringify({ pid: process.pid, mode, root, started: new Date(started).toISOString() });
   // Waiters take the lock in arrival order. Without a queue, a run started the moment
@@ -2237,6 +3519,26 @@ function waitNote(w: LockWait): string | null {
 // Main
 // ---------------------------------------------------------------------------
 
+/**
+ * What to do about a failed pass, printed after STATUS so the caller needs no table of
+ * notes in its docs: the docs load on every run, a failure is rare.
+ */
+function failureFix(note: string): string {
+  if (note === "gate cannot run") return "`cannot run`: fix the verify path. `timed out`: the gate never ends (watch mode, a prompt), or raise --gate-timeout.";
+  if (note === "context file not found") return "Fix the path in \"context\", or remove it.";
+  if (note === "prompt exceeds context ceiling") return "Trim \"context\" (no lockfiles, minified files or big JSON), or split the scope across passes.";
+  if (note.startsWith("still truncated")) return "Split the edits across passes; a new file too big for one reply goes in several smaller files.";
+  if (note === "boundary violation" || note === "model returned a hard-boundary path") return "Off limits to delegation: write it yourself or hand it to the user.";
+  if (note === "model server request failed") return "The error below is the server's reply; check the server's log, and ctx against the model's real context size.";
+  if (note.startsWith("errors only outside scope: ")) {
+    return `The change broke ${note.slice("errors only outside scope: ".length)}, which the pass may not edit. Add those files to "scope" (and say in the task what changes there), or tell the task to keep the API they use.`;
+  }
+  if (note.startsWith("same errors")) {
+    return "The model could not fix these errors. Read them: say in the task exactly what the fix is (a name, a type, an import), or add the file they point at to scope. Re-run at most twice.";
+  }
+  return "Usually an ambiguous contract, or an assert on text the task did not dictate verbatim. Read the errors, tighten that part of the task, re-run (at most twice).";
+}
+
 function fileTag(f: FileReport): string {
   return `${f.path}:${f.lines}L(${f.isNew ? "new" : `+${f.added}/-${f.removed}`})`;
 }
@@ -2255,10 +3557,11 @@ async function checkServer(url: string, model: string | null, ctxSetting: number
     die(`cannot reach the model server at ${url} (${(e as Error).message}). Is it running? If it listens elsewhere, pass --url, set DELEGATE_URL, or put "url" in ${CONFIG_PATH}`, 3);
   }
   const how = `pass --model, set DELEGATE_MODEL, or put "model" in ${CONFIG_PATH}`;
+  let source = "";
   if (model === null) {
     if (available!.length === 1) {
       model = available![0]!;
-      log(`model: ${model} (the only one served at ${url})`);
+      source = " (the only one served)";
     } else if (available!.length === 0) {
       die(`the server at ${url} lists no models; ${how}`, 3);
     } else {
@@ -2268,15 +3571,17 @@ async function checkServer(url: string, model: string | null, ctxSetting: number
     die(`model "${model}" is not served at ${url}. Available: ${available!.join(", ") || "(none)"}`, 3);
   }
   let ctx = ctxSetting;
+  let ctxSource = "";
   if (ctx === null) {
     ctx = await probeCtx(url, model);
     if (ctx === null) {
       ctx = FALLBACK_CTX;
-      log(`context ceiling: assuming ${ctx} tokens; the server does not report one. Set --ctx, DELEGATE_CTX, or "ctx" in ${CONFIG_PATH} to the model's real context size.`);
+      ctxSource = ` (assumed: the server reports none. Set --ctx, DELEGATE_CTX, or "ctx" in ${CONFIG_PATH} to the model's real context size)`;
     } else {
-      log(`context ceiling: ${ctx} tokens (reported by the server)`);
+      ctxSource = " (reported by the server)";
     }
   }
+  log(`model ${model}${source} at ${url}, context ceiling ${ctx} tok${ctxSource}`);
   return { model, ctx };
 }
 
@@ -2331,16 +3636,39 @@ function numberFlag(flags: Record<string, string | boolean>, name: string, fallb
   return v;
 }
 
+/** A --verify command line as argv, its program resolved on PATH (a gate runs absolute paths). */
+function verifyArgv(cmd: string): string[] {
+  const argv = cmd.trim().split(/\s+/).filter(Boolean);
+  if (argv.length === 0) die(`--verify needs a command`, 4);
+  const bin = argv[0].includes("/") ? argv[0] : Bun.which(argv[0]);
+  if (!bin) die(`--verify: "${argv[0]}" is not on PATH`, 4);
+  return [bin, ...argv.slice(1)];
+}
+
 async function main() {
-  const { flags, positional } = parseArgs(process.argv.slice(2));
-  if (flags.help || (positional.length === 0 && !flags.ask)) {
+  const { flags, positional, lists } = parseArgs(process.argv.slice(2));
+  if (flags.help || (positional.length === 0 && !flags.ask && !flags.agent)) {
     console.log(HELP);
     process.exit(flags.help ? 0 : 4);
   }
-  if (flags.ask && positional.length > 0) die(`give either a spec file or --ask, not both`, 4);
+  if ([positional.length > 0, flags.ask !== undefined, flags.agent !== undefined].filter(Boolean).length > 1) {
+    die(`give one of a spec file, --ask or --agent`, 4);
+  }
   if (flags.log) useLogFile(String(flags.log));
+  // `--ask -` / `--agent -` read the text from stdin, so a quoted heredoc keeps $ and
+  // backticks. Seen 2026-10-05: "$orderId" in a double-quoted --ask was expanded away by
+  // the shell, and the model reported the route file "not located".
+  for (const k of ["ask", "agent"] as const) {
+    if (flags[k] !== "-") continue;
+    if (flags.stdin) die(`--${k} - reads the text from stdin, so --stdin cannot pipe input too`, 4);
+    flags[k] = (await Bun.stdin.text()).trim();
+    if (!flags[k]) die(`--${k} -: stdin was empty`, 4);
+  }
+  if (lists.verify && !flags.agent) die(`--verify goes with --agent; a spec file has "verify"`, 4);
 
-  const spec: TaskSpec & Partial<AskSpec> = flags.ask ? { ask: String(flags.ask) } : loadSpec(positional[0]);
+  const spec: TaskSpec & Partial<AskSpec> & Partial<AgentSpec> = flags.ask ? { ask: String(flags.ask) }
+    : flags.agent ? { agent: String(flags.agent), ...(lists.verify ? { verify: lists.verify.map(verifyArgv) } : {}) }
+    : loadSpec(positional[0]);
   const root = resolve(String(flags.root ?? spec.root ?? process.cwd()));
   if (!existsSync(root)) die(`root "${root}" does not exist`, 4);
   const config = loadConfig();
@@ -2353,32 +3681,40 @@ async function main() {
   if (ctxSetting !== null && !(ctxSetting > 0)) die(`the context ceiling must be a positive number, got "${flags.ctx ?? process.env.DELEGATE_CTX}"`, 4);
   const lockWait = numberFlag(flags, "lock-wait", DEFAULT_LOCK_WAIT_S);
 
+  if (spec.ask !== undefined && spec.agent !== undefined) die(`a spec has "ask" or "agent", not both`, 4);
   if (spec.ask !== undefined) {
     await mainAsk(spec as AskSpec, flags, { root, url, model: modelSetting, ctx: ctxSetting }, lockWait);
     return;
   }
-  const passes = expandPasses(spec);
+  if (spec.agent !== undefined) {
+    await mainAgent(spec as AgentSpec, flags, { root, url, model: modelSetting, ctx: ctxSetting }, lockWait);
+    return;
+  }
+  let passes = expandPasses(spec);
+  // --from: re-run a batch from the pass that failed, after fixing the spec; the passes
+  // before it are already green on disk.
+  if (flags.from !== undefined) {
+    const at = passes.findIndex((p, i) => (p.name ?? p.scope[0]) === flags.from || String(i + 1) === flags.from);
+    if (at < 0) die(`--from "${flags.from}" names no pass; passes: ${passes.map((p, i) => `${i + 1}=${p.name ?? p.scope[0]}`).join(", ")}`, 4);
+    passes = passes.slice(at);
+  }
   const maxRetries = numberFlag(flags, "max-retries", DEFAULT_MAX_RETRIES);
   const maxTokens = numberFlag(flags, "max-tokens", DEFAULT_MAX_TOKENS);
   const gateTimeoutS = numberFlag(flags, "gate-timeout", DEFAULT_GATE_TIMEOUT_S);
 
-  // --- The TypeScript gate needs its configs; a custom `verify` gate does not.
+  // --- The default gate needs tsconfig.json (eslint only when configured); `verify` does not.
   if (passes.some((p) => !p.verify)) {
     if (!existsSync(join(root, "tsconfig.json"))) {
       die(`root "${root}" has no tsconfig.json — point root at a project that has one, or add a "verify" gate to the spec`, 4);
     }
-    if (!hasEslintConfig(root)) {
-      die(`root "${root}" has no eslint config — add one, or add a "verify" gate to the spec`, 4);
-    }
   }
 
   const wait = await acquireLock(url, "write", root, lockWait);
-  const served = await checkServer(url, modelSetting, ctxSetting);
+  const { model, ctx } = await checkServer(url, modelSetting, ctxSetting);
   const workDir = await mkdtemp(join(tmpdir(), "delegate-loop-"));
   const opts: RunOptions = {
-    root, url, model: served.model, ctx: served.ctx, maxRetries, maxTokens,
+    root, url, model, ctx, maxRetries, maxTokens,
     review: !flags["no-review"],
-    allowDirtyGate: Boolean(flags["allow-dirty-gate"]),
     gateTimeoutMs: gateTimeoutS * 1000,
     workDir,
   };
@@ -2386,12 +3722,16 @@ async function main() {
   const started = Date.now();
   const baselineAll = new Map<string, string | null>();
   const results: PassResult[] = [];
+  // What the gate checks, not just its name: two passes with `go test -run A` and `-run B`,
+  // or tsc+eslint over different files, share a label but not a verdict.
+  const gateKey = (p: PassSpec) => JSON.stringify(p.verify ?? (hasEslintConfig(root) ? ["tsc+eslint", p.eslintScope ?? p.scope] : ["tsc"]));
   let prevGreenGate: string | null = null;
   try {
     for (const pass of passes) {
-      const r = await runPass(pass, opts, baselineAll, prevGreenGate !== null && prevGreenGate === gateLabel(pass));
+      const preflight = results.length === 0 ? "run" : prevGreenGate === gateKey(pass) ? "skip" : "after-pass";
+      const r = await runPass(pass, opts, baselineAll, preflight);
       results.push(r);
-      prevGreenGate = r.green ? r.gate : null;
+      prevGreenGate = r.green ? gateKey(pass) : null;
       if (!r.green) {
         log(`[${r.name}] FAILED — stopping the batch`);
         break;
@@ -2411,29 +3751,41 @@ async function main() {
       );
     }
     for (const r of results) {
+      if (r.leftOut.count > 0) {
+        console.log(`WARNING: pass=${r.name}: the gate already failed before the pass; ${r.leftOut.count} of those error(s) remain outside its scope` +
+          `${r.leftOut.files.length > 0 ? `: ${r.leftOut.files.join(", ")}` : ""} (not counted against it).`);
+      }
       if (r.reviewNotes) {
         const verdict = r.review === "fixed" ? "found and fixed" : "found; fix failed the gate, so the verified version was kept";
         console.log(`REVIEW: pass=${r.name} ${verdict}:\n${r.reviewNotes.split("\n").map((l) => `  ${l}`).join("\n")}`);
       }
     }
+    // The caller passed --log, so a green report does not repeat the path.
     const logNote = flags.log ? ` Log: ${flags.log}` : "";
     const greenCount = results.filter((r) => r.green).length;
     const note = waitNote(wait);
     if (note) console.log(note);
     if (allGreen) {
-      console.log(`STATUS: green — ${greenCount}/${passes.length} pass(es) verified in ${elapsed}s. Nothing was committed.${logNote}`);
+      console.log(`STATUS: green — ${greenCount}/${passes.length} pass(es) verified in ${elapsed}s.`);
     } else {
       const failed = results[results.length - 1];
       const reason = failed?.note || `retries exhausted (${failed?.attempts ?? 0} attempts)`;
       console.log(`STATUS: failed — ${reason}. ${greenCount}/${passes.length} pass(es) green after ${elapsed}s.${logNote}`);
-      if (failed?.lastErrors) console.log(`\n--- last errors ---\n${truncate(failed.lastErrors, MAX_ERROR_CHARS)}`);
+      console.log(`FIX: ${failureFix(failed?.note ?? "")}`);
+      if (failed?.lastErrors) {
+        const errs = failed.lastErrors;
+        if (errs.length > REPORT_ERROR_CHARS) log(`\n--- last errors (whole) ---\n${truncate(errs, MAX_ERROR_CHARS)}`);
+        console.log(`\n--- last errors ---\n${errs.length > REPORT_ERROR_CHARS ? `${errs.slice(0, REPORT_ERROR_CHARS)}\n...[${errs.length - REPORT_ERROR_CHARS} more chars in the log]` : errs}`);
+      }
     }
     if (flags.diff) await printDiff(root, baselineAll, results, workDir);
     recordUsage({
       mode: "write", root, status: allGreen ? "green" : "failed", passes: results.length,
       attempts: results.reduce((n, r) => n + r.attempts, 0),
       files: results.flatMap((r) => r.files.map((f) => `${f.path}:${f.lines}`)), elapsed,
-      ...(passes.some((p) => p.patch) ? { patch: true } : {}),
+      ...(results.some((r) => r.patch) ? { patch: true } : {}),
+      // Why attempts were sent back: what the next round of tuning needs to see.
+      ...(results.some((r) => r.kinds.length > 0) ? { kinds: results.flatMap((r) => r.kinds) } : {}),
       ...(allGreen ? {} : { note: results[results.length - 1]?.note || "retries exhausted" }),
       ...(wait.holder ? { waited: wait.waitedS } : {}),
     });
@@ -2454,6 +3806,7 @@ async function mainAsk(
     maxTokens: numberFlag(flags, "max-tokens", spec.maxTokens ?? DEFAULT_MAX_TOKENS),
     readBudget: numberFlag(flags, "read-budget", spec.readBudget ?? DEFAULT_READ_BUDGET),
     maxTurns: numberFlag(flags, "max-turns", spec.maxTurns ?? DEFAULT_MAX_TURNS),
+    maxSeconds: numberFlag(flags, "max-seconds", spec.maxSeconds ?? DEFAULT_ASK_SECONDS),
     maxReadChars: numberFlag(flags, "max-read-chars", spec.maxReadChars ?? DEFAULT_MAX_READ_CHARS),
     maxFileBytes: numberFlag(flags, "max-file-bytes", spec.maxFileBytes ?? DEFAULT_MAX_FILE_BYTES),
     toolTurnTokens: numberFlag(flags, "tool-turn-tokens", spec.toolTurnTokens ?? DEFAULT_TOOL_TURN_TOKENS),
@@ -2474,8 +3827,8 @@ async function mainAsk(
     question += `\n\nInput:\n\`\`\`\n${input.trimEnd()}\n\`\`\``;
   }
   const wait = await acquireLock(base.url, "ask", base.root, lockWait);
-  const served = await checkServer(base.url, base.model, base.ctx);
-  const opts: AskOptions = { ...base, model: served.model, ctx: served.ctx, ...limits };
+  const { model, ctx } = await checkServer(base.url, base.model, base.ctx);
+  const opts: AskOptions = { ...base, model, ctx, ...limits };
 
   const r = await runAsk(question, opts);
   const s = r.state;
@@ -2485,11 +3838,14 @@ async function mainAsk(
     r.repeats > 0 ? `${r.repeats} repeated call(s) skipped` : "",
     r.discarded > 0 ? `${r.discarded} turn(s) thrown away` : "",
     r.stalled ? "tool use ended on repeats" : "",
+    r.continued ? "continued once after NOT FOUND" : "",
+    r.forced === "turns" ? "answered at the turn limit" : r.forced === "time" ? "answered at the time limit" : r.forced === "context" ? "answered at the context limit" : "",
   ].filter(Boolean).map((x) => `, ${x}`).join("");
   const counts = `${r.turns} turn(s), ${s.reads} file(s) read of ${opts.readBudget}, ${s.greps} grep(s), ${s.lists} list(s)${extras}, ${elapsed}s`;
   const note = waitNote(wait);
   if (r.answer !== null) {
-    console.log(r.answer);
+    // "NOT FOUND: none" is the model saying it found everything: no news, no tokens.
+    console.log(r.answer.replace(/\n*^\s*\**NOT FOUND:?\**:?\s*(none|nothing|n\/a)\b.*$/gim, "").trimEnd());
     console.log("");
     if (s.budgetExhausted) {
       console.log(`WARNING: read budget exhausted at ${opts.readBudget} file(s); the answer covers only the files read. Re-run with --read-budget ${opts.readBudget * 2} or narrow the question.`);
@@ -2497,17 +3853,20 @@ async function mainAsk(
     if (r.truncated) {
       console.log(`WARNING: the answer was cut off at ${opts.maxTokens} tokens. Re-run with --max-tokens ${Math.min(opts.maxTokens * 2, MAX_TOKEN_CEILING)}.`);
     }
-    if (r.forced === "turns") {
-      console.log(`WARNING: the model used all ${opts.maxTurns} turns and was told to answer with what it had, so part of the question may be unanswered. Ask a narrower question (one topic per ask), or re-run with --max-turns ${opts.maxTurns * 2}.`);
-    }
-    if (r.forced === "context") {
-      console.log(`WARNING: the context filled up before the model finished looking, so it was told to answer with what it had. Ask a narrower question, name the files to grep, or lower --max-read-chars.`);
+    // A forced answer is usually complete (three of three were, 2026-10-05), so the limit
+    // alone is no warning; the model's own NOT FOUND line says what is missing.
+    const missing = notFoundParts(r.answer);
+    if (missing) {
+      const why = r.forced === "turns" ? ` It used all ${opts.maxTurns} turns (--max-turns ${opts.maxTurns * 2} gives more).`
+        : r.forced === "time" ? ` It reached the ${opts.maxSeconds}s limit.`
+        : r.forced === "context" ? " The context filled up." : "";
+      console.log(`WARNING: not found: ${missing}.${why} Re-ask only that part, naming the files or symbols you know.`);
     }
     if (r.toolsEnded) {
       console.log(`WARNING: the model's tool calls broke twice in a row (runaway or cut off), so tool use ended early. The answer covers only what it had read. A narrower question usually avoids this.`);
     }
     if (note) console.log(note);
-    console.log(`STATUS: answered — ${counts}.${logNote}`);
+    console.log(`STATUS: answered — ${counts}.`);
   } else {
     if (note) console.log(note);
     console.log(`STATUS: failed — ${r.note}. ${counts}.${logNote}`);
@@ -2521,6 +3880,7 @@ async function mainAsk(
     ...(r.discarded > 0 ? { discarded: r.discarded } : {}),
     ...(r.repeats > 0 ? { repeats: r.repeats } : {}),
     ...(r.stalled ? { stalled: true } : {}),
+    ...(r.continued ? { continued: true } : {}),
     ...(r.forced ? { forced: r.forced } : {}),
     ...(wait.holder ? { waited: wait.waitedS } : {}),
     maxTurns: opts.maxTurns,

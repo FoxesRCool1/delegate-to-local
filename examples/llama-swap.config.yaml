@@ -1,7 +1,10 @@
 # Example llama-swap config for delegate-to-local (llama.cpp + llama-swap).
-# This is the setup every number in reference.md was measured on:
+# The setup the README's numbers were measured on:
 # Qwen3.8-27B UD-Q4_K_XL, fully on a 24 GB GPU, 96k context, vision and
 # thinking off. Change the paths, -c and the model to match your machine.
+# A thinking build works too (reference.md, "Settings and server"): drop -rea off
+# and set --reasoning-budget 4096, the room write mode adds for thinking.
+# llama-server and llama-swap also serve /v1/messages, which agent mode needs.
 #
 # llama-swap listens on 127.0.0.1:8080 by default (-listen). Then:
 #   ~/.config/delegate-to-local/config.json
@@ -31,4 +34,4 @@ models:
       -rea off
       # -c 131072 left 0.4 GB of VRAM free and lagged the desktop; 98304 leaves ~1.8 GB.
       # -np 1: one slot. The script holds a lock so runs queue instead of colliding.
-      # -rea off: no thinking phase. The script's loops need plain answers and tool calls.
+      # -rea off: no thinking phase. Faster; write mode passed more often with thinking on.
