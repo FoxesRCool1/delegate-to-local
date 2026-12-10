@@ -1,37 +1,42 @@
 # Example llama-swap config for delegate-to-local (llama.cpp + llama-swap).
-# The setup the README's numbers were measured on:
-# Qwen3.8-27B UD-Q4_K_XL, fully on a 24 GB GPU, 96k context, vision and
-# thinking off. Change the paths, -c and the model to match your machine.
-# A thinking build works too (reference.md, "Settings and server"): drop -rea off
-# and set --reasoning-budget 4096, the room write mode adds for thinking.
-# llama-server and llama-swap also serve /v1/messages, which agent mode needs.
+# The current setup (reference.md, "Model and server"): Qwen4-35B-A3B, Avalon's own GGUF
+# (IQ4_K/IQ5_K/IQ6_K experts) on the Avalon llama.cpp fork, text + images, 512k context, thinking
+# on, on a 24 GB GPU with 62 GiB RAM (the expert cache takes the VRAM left over; the other experts
+# and the PLE table sit in RAM). The IQ4_K..IQ6_K types and GGML_CUDA_MOE_* are Avalon-only; stock
+# llama.cpp needs a stock Qwen4 GGUF.
+#
+# Thinking stays on at the server: the script turns it off per request in ask mode, and in
+# agent mode thinks until the agent's first Edit. Do not set --reasoning-effort for Qwen4: its
+# template refuses an effort when a request turns thinking off. The script asks for its own
+# thinking budget per call (thinking_budget_tokens); --reasoning-budget is the ceiling.
 #
 # llama-swap listens on 127.0.0.1:8080 by default (-listen). Then:
 #   ~/.config/delegate-to-local/config.json
-#   { "url": "http://127.0.0.1:8080", "model": "qwen3.8-27b-delegate" }
-# The context size is read from the server, so "ctx" is not needed here.
+#   { "url": "http://127.0.0.1:8080", "model": "qwen4-35b", "visionModel": "qwen4-35b", "ctx": 524288 }
 
 healthCheckTimeout: 900
 logLevel: info
 globalTTL: 900              # unload after 15 min idle
 
 macros:
-  llama_server: "/path/to/llama.cpp/build/bin/llama-server"
+  avalon_server: "/path/to/avalon/build/bin/llama-server"
   models: "/path/to/models"
 
 models:
-  "qwen3.8-27b-delegate":
-    name: "Qwen3.8 27B — delegate (no vision, 96k, no thinking)"
-    description: "For delegate-to-local. q8_0 KV cache, MTP draft, reasoning off."
+  "qwen4-35b":
+    name: "Qwen4-35B-A3B (Avalon IQ4_K/IQ5_K/IQ6_K + MTP, text+vision, 512k, thinking)"
+    ttl: 3600
+    env:
+      - "GGML_CUDA_MOE_CACHE_RESERVE_MB=2300"   # VRAM the expert cache leaves free for the desktop (1800 was too tight once)
     cmd: |
-      ${llama_server}
-      -m ${models}/Qwen3.8-27B-GGUF/Qwen3.8-27B-UD-Q4_K_XL.gguf
-      --no-mmproj
+      ${avalon_server}
+      -m ${models}/Qwen4-35B-A3B-Avalon-GGUF/Qwen4-35B-A3B-Avalon-IQ4K-00001-of-00003.gguf
+      -md ${models}/Qwen4-35B-A3B-Avalon-GGUF/mtp-Qwen4-35B-A3B-shared-Q8_0.gguf
+      --spec-draft-vocab /path/to/avalon/data/draft-vocab/en-fr.bin   # Avalon 3ad2d2c+; the shared head has no LM head of its own
+      --mmproj ${models}/Qwen4-35B-A3B-Avalon-GGUF/mmproj-Qwen4-35B-A3B-Q8_0.gguf --no-mmproj-offload --image-max-tokens 1024
       --host 127.0.0.1 --port ${PORT}
-      -ngl 99 -fa on --jinja -np 1
-      -c 98304 -ctk q8_0 -ctv q8_0
-      --spec-type draft-mtp --spec-draft-n-max 3
-      -rea off
-      # -c 131072 left 0.4 GB of VRAM free and lagged the desktop; 98304 leaves ~1.8 GB.
-      # -np 1: one slot. The script holds a lock so runs queue instead of colliding.
-      # -rea off: no thinking phase. Faster; write mode passed more often with thinking on.
+      -c 524288 -b 8192 -ub 8192 -fa on -ctk q8_0 -ctv q8_0 --jinja --parallel 1
+      --spec-type draft-mtp --spec-draft-n-max 3 -ubd 1024 -ctkd q8_0 -ctvd q8_0
+      --cache-ram 2048
+      --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0 --presence-penalty 0
+      --reasoning-format deepseek --reasoning-budget 16384

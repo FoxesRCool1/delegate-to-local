@@ -19,14 +19,13 @@ Do not read the scope files to write the contract. Ask for the names, signatures
 
 ## Spec
 
-Write it to your scratchpad, not the project, in the same Bash call that runs it:
+Write it to your scratchpad (Write tool), not the project, then run it with both paths in full:
 
 ```sh
-cat > "$W/spec.json" <<'EOF'
-{ "root": "/abs/project", "passes": [ ... ] }
-EOF
-$S "$W/spec.json" --log "$W/run.log"
+~/.claude/skills/delegate-to-local/scripts/delegate-loop.ts /abs/scratchpad/spec.json
 ```
+
+Its `verify` is argv arrays with absolute tool paths (`[["/usr/bin/bun","test","src/x.test.ts"]]`), unlike agent mode's `--verify "bun test src/x.test.ts"` strings.
 
 ```json
 { "root": "/abs/project",

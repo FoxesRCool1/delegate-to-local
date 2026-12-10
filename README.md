@@ -1,3 +1,6 @@
+> Set up for Qwen4-35B-A3B (Avalon llama.cpp fork, text + images, 512k context) on llama-swap at :8081.
+> For another server or model, set `url`, `model` and `ctx` in `~/.config/delegate-to-local/config.json`.
+
 # delegate-to-local
 
 A skill for Claude Code (and any agent that reads `SKILL.md` skills) that hands
@@ -10,11 +13,14 @@ Three modes, one script, one short report.
   patches the files. A script gates them (tsc + eslint, or any command you name),
   checks the contract, has the model review its own output, retries with the
   errors fed back, and prints a few-line report. Nothing is committed.
-- **Agent mode.** The agent writes a short task. Headless Claude Code runs on the
-  local model, finds the files itself and edits them; the script then gates the
-  changed files, checks asserts and the hard boundary, reviews the diff, and sends
-  failures back into the same session. A relay fixes the one thing Claude Code and a
-  Qwen chat template disagree on (system messages mid-conversation).
+- **Agent mode.** The agent writes a short task (a file; several files run as one
+  batch). Headless Claude Code runs on the local model, finds the files itself and
+  edits them; the script then gates the changed files, checks asserts and the hard
+  boundary, and sends failures back into the same session (`--review` adds a
+  report-only self-review). A green run's changes go into the project; a failed run
+  leaves it unchanged. A relay fixes the one thing Claude Code and a Qwen chat
+  template disagree on (system messages mid-conversation), and stops a model that
+  repeats the same call.
 - **Ask mode.** The agent asks one question. The local model greps, lists and reads
   the repo itself and answers with `path:line` citations. File contents go into the
   local model's context, never into the agent's.
@@ -49,15 +55,12 @@ read answer             <-       answer + WARNING? + STATUS line
 - **A local model server** that speaks the OpenAI chat API with streaming and tool
   calls: llama.cpp's `llama-server`, [llama-swap](https://github.com/mostlygeek/llama-swap),
   Ollama, LM Studio, vLLM.
-- **A model that follows instructions and calls tools.** The numbers in these docs
-  were measured with Qwen3.8-27B (Unsloth UD-Q4_K_XL, thinking off) and Ternary
-  Bonsai 2 27B (thinking on), each on one 24 GB GPU; `examples/llama-swap.config.yaml`
-  is a starting setup. Thinking builds work: ask and agent mode turn thinking off per
-  request, write mode keeps it. Smaller instruction-tuned coders should work; they are
-  not measured.
-- **For agent mode only:** [Claude Code](https://claude.com/claude-code) (the
-  `claude` CLI) on PATH, and a server that also speaks the Anthropic Messages API
-  (`/v1/messages`). llama-server and llama-swap do. Ask and write mode need neither.
+- **A model that follows instructions and calls tools.** Most numbers in these docs
+  were measured with Qwen3.8-27B on a 24 GB GPU. The current setup (since 2026-12-06) is
+  Qwen4-35B-A3B (Avalon IQ4_K/IQ5_K/IQ6_K experts) on the Avalon fork (text + images, 512k context) on llama-swap
+  (`reference.md`, "Model and server"); `examples/llama-swap.config.yaml` is that setup. Thinking builds work: ask and
+  agent mode turn thinking off per request. Smaller instruction-tuned coders should work;
+  they are not measured.
 - Optional: [ripgrep](https://github.com/BurntSushi/ripgrep) (`rg`) for faster
   grep that respects `.gitignore`.
 
@@ -81,27 +84,24 @@ and prints a smoke-test command. It never touches your projects.
 
 ## Setup
 
-Three settings. First match wins: **flag > environment > config file > detection >
-built-in**.
+Nothing to set for the built-in setup. Three settings override it; first match wins:
+**flag > environment > config file > built-in**.
 
-| Setting | Flag | Env | Config key | Detected from | Built-in |
-|---|---|---|---|---|---|
-| server URL | `--url` | `DELEGATE_URL` | `url` | — | `http://127.0.0.1:8080` |
-| model id | `--model` | `DELEGATE_MODEL` | `model` | the only model the server lists | — |
-| context ceiling (tokens) | `--ctx` | `DELEGATE_CTX` | `ctx` | `/props` on llama-server, `/upstream/<model>/props` behind llama-swap | 32768 |
+| Setting | Flag | Env | Config key | Built-in |
+|---|---|---|---|---|
+| server URL | `--url` | `DELEGATE_URL` | `url` | `http://127.0.0.1:8081` |
+| model id | `--model` | `DELEGATE_MODEL` | `model` | `qwen4-35b`, else the only model the server lists |
+| context ceiling (tokens) | `--ctx` | `DELEGATE_CTX` | `ctx` | 524288 |
+| look-mode model | — | `DELEGATE_VISION_MODEL` | `visionModel` | the model id above |
 
 `~/.config/delegate-to-local/config.json` looks like this:
 
 ```json
-{ "url": "http://127.0.0.1:8080", "model": "qwen3.8-27b-delegate" }
+{ "url": "http://127.0.0.1:8081", "model": "qwen4-35b", "visionModel": "qwen4-35b", "ctx": 524288 }
 ```
 
-- **llama-server / llama-swap:** the context size is read from the server. Nothing
-  else to set.
-- **Ollama, LM Studio, vLLM:** add `"ctx"` with the model's real context length.
-  Ollama defaults to a small context and cuts an oversized prompt without a word,
-  and the head of the prompt is where the contract lives. Raise Ollama's
-  `num_ctx` (or `OLLAMA_CONTEXT_LENGTH`) and set `ctx` to match.
+- Set `ctx` to the model's real context length. A server that silently cuts an
+  oversized prompt cuts its head, which is where the contract lives.
 - The script serves one run at a time per server URL (a lock file in
   `~/.cache/delegate-to-local/`). A second run waits and says so in its report.
 - `DELEGATE_CONFIG`, `DELEGATE_USAGE_LOG` and `DELEGATE_LOCK_DIR` move the config
@@ -110,21 +110,18 @@ built-in**.
 
 ## Use
 
-The agent reads `SKILL.md` and delegates when you ask: type `/delegate-to-local`, or
-say "delegate this", "ask the local model", or "build X with the local LLM". It
-picks a mode, writes the question, task or spec, runs the script, and reads the
-report. It does not start on its own, because a delegated job saves tokens but takes
-longer (measured: an 11-file feature, 109K tokens in 4 min alone, 88K in 26 min
-delegated). To have it delegate by default, say so in your `CLAUDE.md`.
+The agent reads `SKILL.md` and decides when to delegate. Say things like
+"delegate this", "ask the local model", "find every X in this repo", or "build X
+with the local LLM". It will write the spec or the question, run the script in the
+background, and read the report.
 
 By hand:
 
 ```sh
 S=~/.claude/skills/delegate-to-local
-$S/scripts/delegate-loop.ts examples/single.json --log /tmp/run.log
+$S/scripts/delegate-loop.ts examples/single.json          # progress: ~/.local/state/delegate-to-local/runs/, or --verbose
 $S/scripts/delegate-loop.ts --ask "list every env var read via process.env, path:line" --root ~/src/app --read-budget 40
 tail -500 build.log | $S/scripts/delegate-loop.ts --ask "which 3 errors block the build?" --root . --stdin
-$S/scripts/delegate-loop.ts --agent "rename the Cart total helper to cartTotal everywhere" --root ~/src/app --verify "bun test"
 $S/scripts/delegate-loop.ts --help
 ```
 
@@ -144,7 +141,7 @@ formatters. `examples/` has a single pass, a multi-pass batch, a Python pass wit
 | `scripts/delegate-loop.ts` | The loop. `--help` prints the spec format, the flags and the settings order. |
 | `install.sh` | Installer. |
 | `examples/` | Four specs and the reference llama-swap config. |
-| `test/run.sh` | 411 deterministic tests against a scripted mock server (`test/mock-llama.ts`) and a fake claude CLI (`test/fake-claude.ts`). No model or GPU needed. |
+| `test/run.sh` | 346 deterministic tests against a scripted mock server (`test/mock-llama.ts`) and a fake claude CLI (`test/fake-claude.ts`). No model or GPU needed. |
 
 ## What it protects
 
@@ -163,7 +160,7 @@ formatters. `examples/` has a single pass, a multi-pass batch, a Python pass wit
 
 ## Measured
 
-On the reference setup (Qwen3.8-27B, 24 GB GPU, 96k context), no generated code
+On the earlier reference setup (Qwen3.8-27B, 24 GB GPU, 96k context), no generated code
 read by the agent. The full tables are in `reference.md`.
 
 | Job | Result | Time |
@@ -183,7 +180,7 @@ bun run typecheck
 test/run.sh
 ```
 
-411 tests, about a minute, no model and no GPU: green first try, review finds a
+346 tests, about a minute, no model and no GPU: green first try, review finds a
 defect and the fix passes, a review fix that breaks the gate is rolled back, budget
 bumps on truncation, misspelt keys refused, a gate that cannot start or hangs, the
 shrink guard, patch mode (missed SEARCH fed back, indentation repair, ambiguous
@@ -206,7 +203,7 @@ file, server detection, several models with none chosen).
   green is rolled back. Review can slow a pass down but cannot make it worse.
 - **No middle layer.** An earlier version dispatched a cloud subagent to write the
   spec and run the loop. It cost more tokens than it saved and lost contract
-  fidelity on the way through. The agent runs the script itself and
+  fidelity on the way through. The agent runs the script in the background and
   reads a report that is a few lines long.
 - **One run at a time.** A local server has one slot, so parallel runs only queue
   and look hung. A lock file per server URL makes a second run wait and say why.
@@ -234,10 +231,11 @@ file, server detection, several models with none chosen).
 
 ## Support
 
-If this saves you tokens, you can buy me a coffee!
+If this saves you tokens, you can buy the author a coffee:
 [ko-fi.com/foxesrcool](https://ko-fi.com/foxesrcool).
 
-Issues and pull requests are welcome!
+Issues and pull requests are welcome at
+[github.com/FoxesRCool1/delegate-to-local](https://github.com/FoxesRCool1/delegate-to-local).
 
 ## License
 
